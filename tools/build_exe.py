@@ -8,8 +8,9 @@ libraries go in _internal\, while AR4.exe, configs, programs, STLs and data fold
 top so AR4.exe is easy to find. Modules that keep files beside themselves (ar4_ai, ar4_ui,
 ar4_splash, ar4_stations) use the AR4.exe folder when frozen.
 
-Left out on purpose: ai_keys.json (private API keys), ai_memory.json and ai_traces\\ (this PC's
-AI history), ErrorLog, .venv, git files and the developer scripts.
+Left out on purpose: ai_keys.json (private API keys), ai_memory.json, ai_traces\\ and policies\\
+(this PC's AI history and learned grips), test.ar4, ErrorLog, .venv, git files and the developer
+scripts. ai_stations.json ships empty so a new install starts with no stations.
 """
 import argparse
 import os
@@ -26,10 +27,13 @@ BUILD = ROOT / "build"
 # top-level files the program reads at run time (configs, robot STLs, programs, images, docs)
 TOP_PATTERNS = ("*.json", "*.STL", "*.stl", "*.ar4", "*.AR4", "*.png", "*.gif", "*.jpg", "*.ico",
                 "*.txt", "*.md")
-TOP_SKIP = {"ai_keys.json", "ai_memory.json", "requirements.txt", "ErrorLog",
+TOP_SKIP = {"ai_keys.json", "ai_memory.json", "ai_stations.json", "test.ar4",
+            "requirements.txt", "ErrorLog",
             "AR.ico", "AR.png"}           # old grey icon; the program uses assets\icon-*.png
-# folders copied whole (minus caches / sources)
-DATA_DIRS = ("assets", "wakeword_models", "policies", "sketches",
+# written fresh into the build instead of copying this PC's copy
+EMPTY_FILES = {"ai_stations.json": '{\n "stations": [],\n "tools": [],\n "hand_over": null,\n "holding": ""\n}\n'}
+# folders copied whole (minus caches / sources). policies\ is left out: the program makes it on first save.
+DATA_DIRS = ("assets", "wakeword_models", "sketches",
              "ARrobots/CAD EOAT", "ARrobots/CAD Imported")
 SKIP_NAMES = {"__pycache__", ".git", ".venv"}
 
@@ -110,6 +114,8 @@ def main():
         for f in ROOT.glob(pat):
             if f.is_file() and f.name not in TOP_SKIP:
                 shutil.copy2(f, out / f.name)
+    for name, text in EMPTY_FILES.items():
+        (out / name).write_text(text, encoding="utf-8")
     for d in DATA_DIRS:
         if (ROOT / d).is_dir():
             copy_tree(ROOT / d, out / d)
