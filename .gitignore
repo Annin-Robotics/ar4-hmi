@@ -8,3 +8,6 @@ wakeword_models/
 # PyInstaller output (python toolsuild_exe.py)
 dist/
 build/
+
+# Local Python environment (make your own with: python -m venv .venv)
+.venv/
