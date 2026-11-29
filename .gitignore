@@ -11,3 +11,7 @@ build/
 
 # Local Python environment (make your own with: python -m venv .venv)
 .venv/
+
+# Python bytecode (rebuilt automatically)
+__pycache__/
+*.pyc
