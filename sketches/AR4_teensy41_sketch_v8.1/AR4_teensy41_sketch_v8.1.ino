@@ -497,6 +497,7 @@ bool splineEndReceived;
 bool suppressReplies = false;   // true while executing a queued move
 bool stopRequested = false;     // soft stop received, reply pending
 bool cmdExecuting = false;      // a command from cmdBuffer1 is being processed
+bool calibrating = false;       // limit calibration running: keep reading serial so {"cmd":"stop"} can abort it
 bool motionFault = false;       // set whenever an alarm is printed
 const int IN_QUEUE_SIZE = 4;
 String inQueue[IN_QUEUE_SIZE];  // complete lines read from serial, not yet in cmdBuffers
@@ -2159,6 +2160,9 @@ bool driveLimit(const int steps[], float SpeedVal) {
 
   while (DriveLimInProc == 1 && estopActive == false) {
 
+    // A stop request (Esc on the PC) aborts calibration: it sets estopActive
+    processSerial();
+
     for (int i = 0; i < numJoints; i++) {
 
       if (complete[i] == 1) {
@@ -2260,6 +2264,8 @@ void backOff(uint8_t J1req, uint8_t J2req, uint8_t J3req, uint8_t J4req, uint8_t
   };
 
   for (int step = 0; step < backoffSteps && estopActive == false; step++) {
+
+    processSerial();  // stop request aborts calibration
 
     if (J1req == 1) pulseStep(J1stepPin);
     if (J2req == 1) pulseStep(J2stepPin);
@@ -2730,6 +2736,8 @@ void driveMotorsJ(int J1step, int J2step, int J3step, int J4step, int J5step, in
     if (splineTrue) {
       processSerial();
       maybeSendTelemetry(stepMonitors);
+    } else if (calibrating) {
+      processSerial();  // stop request aborts the move to centre after calibration
     }
 
     ////DELAY CALC/////
@@ -5085,12 +5093,23 @@ void calibrateLimits(JsonDocument &doc) {
 
   bool success;
 
+  // While calibrating, the drive loops keep reading serial so {"cmd":"stop"} aborts.
+  // An abort (or E-stop) returns before the joint positions are set: the robot stays
+  // uncalibrated. The reply is sent by finishStop() (soft stop) or EstopProg() (E-stop).
+  calibrating = true;
+
   SpeedIn = 25;
   success = driveLimit(JStep, SpeedIn);
+
+  if (estopActive) {
+    calibrating = false;
+    return;
+  }
 
   if (!success) {
     Serial.println("EA");
     estopActive = true;
+    calibrating = false;
     return;
   }
 
@@ -5100,13 +5119,24 @@ void calibrateLimits(JsonDocument &doc) {
           5,     // speed
           700);  // steps
 
+  if (estopActive) {
+    calibrating = false;
+    return;
+  }
+
   //DRIVE TO LIMITS SLOW
   SpeedIn = 2;
   success = driveLimit(JStep, SpeedIn);
 
+  if (estopActive) {
+    calibrating = false;
+    return;
+  }
+
   if (!success) {
     Serial.println("EA");
     estopActive = true;
+    calibrating = false;
     return;
   }
 
@@ -5227,6 +5257,7 @@ void calibrateLimits(JsonDocument &doc) {
     J1dir, J2dir, J3dir, J4dir, J5dir, J6dir, J7dir, J8dir, J9dir,
     SpeedType, SpeedVal, ACCspd, DCCspd, ACCramp);
 
+  calibrating = false;
   sendRobotPos();
   inData = "";  // Clear received buffer
 }

@@ -54,6 +54,27 @@ pip install -r requirements.txt
 # Run the control interface
 python AR4.py
 
+## 🗣️ AI Assist tab
+Say or type "pick up the red pen" and the robot does it. The AI Assist tab runs Google's
+Gemini Robotics-ER model (`ar4_ai.py`): it plans with function calling, finds objects with
+agentic vision (it can zoom and crop the photo itself, and returns precise image points),
+and transcribes push-to-talk voice, all with one key.
+
+Quick start, no hardware: paste a Google AI key (aistudio.google.com, API keys; the
+"Paste" and "From file" buttons accept the key text or a file containing it), click
+"Add test objects", then type or say "pick up the red pen". The virtual robot moves to the
+look pose, photographs the table with a camera mounted on its tool, finds the pen, and
+picks it up.
+
+Real hardware: choose "Camera on the robot" (eye-in-hand: set its field of view and its
+mount offset/rotation from the TCP) or "Fixed camera" (uses the Vision tab calibration),
+set the table height, and set the look pose ("Look pose = current position"). Moves stay
+above the table surface; Stop ends the agent and halts the robot. Voice needs
+`pip install sounddevice` (or `arecord` on Linux). The key is stored in plain text in
+ARconfig.json.
+
+---
+
 ## 🧠 Troubleshooting
 - **Serial connection issues** → Verify correct COM port and Teensy 4.1 firmware version ≥ 6.3.  
 - **Display lag in visualization** → Disable real-time rendering under *Settings → Viewer Options*.

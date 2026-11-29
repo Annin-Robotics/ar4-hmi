@@ -1,0 +1,10 @@
+# Private API keys for the AI Assist tab (written by ARrobots/Calibration.py)
+ai_keys.json
+.env
+
+# Wake word models for AI live mode (downloaded on first use by ar4_ai.WakeListener)
+wakeword_models/
+
+# PyInstaller output (python toolsuild_exe.py)
+dist/
+build/

@@ -36,12 +36,12 @@ from PIL import Image, ImageTk
 
 logger = logging.getLogger("ARrobots.ui")
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__))   # exe build: the folder with AR4.exe
 ASSETS = os.path.join(HERE, "assets")
 IS_WINDOWS = sys.platform.startswith("win")
 
 APP_NAME = "AR4 Robot Control"
-APP_VERSION = "8.1"
+APP_VERSION = "8.2"
 
 # --------------------------------------------------------------------------- palette
 PALETTES = {
@@ -373,6 +373,7 @@ def _apply_styles(s):
     s.configure("Warn.TLabel", foreground=c["caution"], font=F(10, "bold"))
     s.configure("Alarm.TLabel", foreground=c["danger"], font=F(10, "bold"))
     s.configure("Jointlim.TLabel", foreground=c["muted"], font=F(8))
+    s.configure("Muted.TLabel", foreground=c["muted"], font=F(9))   # help text under settings
     s.configure("Frame1.TFrame", background=c["fg"])
 
     # Header / brand bar
@@ -774,6 +775,18 @@ def page(frame):
     return getattr(frame, "_outer", frame)
 
 
+def wheel_scroll(canvas, vsb=None):
+    """Let the mouse wheel scroll this canvas while the pointer is over anything inside it.
+
+    Use this instead of canvas.bind_all('<MouseWheel>', ...): bind_all REPLACES the one
+    app-wide wheel handler, and the matching unbind_all deletes it, which left the wheel
+    dead in every window for the rest of the session."""
+    key = str(canvas)
+    _SCROLLERS[key] = (canvas, vsb)
+    canvas.bind("<Destroy>", lambda e: _SCROLLERS.pop(key, None) if str(e.widget) == key else None,
+                add="+")
+
+
 _NO_WHEEL = {"Listbox", "Text", "TCombobox", "Treeview", "Scale", "TScale", "Canvas"}
 
 
@@ -787,8 +800,11 @@ def _on_wheel(event):
         key = str(w)
         if key in _SCROLLERS:
             canvas, vsb = _SCROLLERS[key]
-            if not vsb.winfo_ismapped():
+            if vsb is not None and not vsb.winfo_ismapped():
                 return
+            first, last = canvas.yview()
+            if first <= 0.0 and last >= 1.0:
+                return          # everything already in view: nothing to scroll
             if getattr(event, "num", None) == 4:
                 step = -1
             elif getattr(event, "num", None) == 5:
@@ -863,6 +879,7 @@ class _ProcSplash:
         self.modal = modal
         self.closed = False
         self.skipped = False
+        self.on_abort = None
         self._started = None
         self._lock = threading.Lock()
         try:
@@ -870,7 +887,7 @@ class _ProcSplash:
         except Exception:
             self.nframes = 1
 
-        args = _splash_child_command() + ["--message", message]
+        args = _splash_child_command() + ["--message", message, "--parent-pid", str(os.getpid())]
         if modal and root.winfo_viewable():
             cx = root.winfo_rootx() + root.winfo_width() // 2
             cy = root.winfo_rooty() + root.winfo_height() // 2
@@ -897,6 +914,13 @@ class _ProcSplash:
                     self._ready.set()
                 elif line == "skip":
                     self.skipped = True
+                elif line == "abort":
+                    cb = self.on_abort
+                    if cb is not None:
+                        try:
+                            cb()          # runs on this reader thread: the Tk loop is blocked
+                        except Exception:
+                            logger.exception("splash abort handler failed")
         except Exception:
             pass
         self._ready.set()
@@ -917,6 +941,15 @@ class _ProcSplash:
 
     def set_message(self, message):
         self.step(message)
+
+    def set_abortable(self, on_abort, hint="Press Esc to abort"):
+        """on_abort(): called (from a background thread) when the user presses Esc.
+        None turns the hint and the Esc key off again."""
+        self.on_abort = on_abort
+        if on_abort is None:
+            self._send("abort_off")
+        else:
+            self._send("abort_on " + hint.replace("\n", " "))
 
     def start(self):
         if self._started is None:
@@ -1011,6 +1044,11 @@ class _TkSplash:
         self.msg = _tkw(tk.Label, w, text=message, bg=bg, fg=muted, font=F(11), anchor="w")
         self.msg.pack(fill="x", padx=pad, pady=(4, 14))
 
+        self.hint = _tkw(tk.Label, w, text="", bg=bg, fg=PALETTES["dark"]["accent"],
+                         font=F(11, "bold"), anchor="w")
+        self.on_abort = None
+        self._abort_gen = 0
+
         self.bar_w = self.photo.width()
         self.bar = _tkw(tk.Canvas, w, width=self.bar_w, height=3, bg=PALETTES["dark"]["border"],
                         highlightthickness=0, bd=0)
@@ -1050,6 +1088,43 @@ class _TkSplash:
     def set_message(self, message):
         if not self.closed:
             self.msg.configure(text=message)
+
+    def set_abortable(self, on_abort, hint="Press Esc to abort"):
+        """Same as _ProcSplash.set_abortable. This window shares the blocked Tk loop, so
+        Esc is read from the keyboard state by a thread (Windows only)."""
+        if self.closed:
+            return
+        self.on_abort = on_abort
+        self._abort_gen += 1
+        if on_abort is None:
+            self.hint.pack_forget()
+        else:
+            self.hint.configure(text=hint)
+            self.hint.pack(fill="x", padx=40, pady=(0, 14), before=self.bar)
+            if IS_WINDOWS:
+                threading.Thread(target=self._watch_esc, args=(self._abort_gen,),
+                                 daemon=True).start()
+        try:
+            self.win.update_idletasks()
+        except tk.TclError:
+            pass
+
+    def _watch_esc(self, gen):
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+        except Exception:
+            return
+        was_down = True                    # a key already held down does not count
+        while not self.closed and gen == self._abort_gen:
+            down = bool(user32.GetAsyncKeyState(0x1B) & 0x8000)
+            if down and not was_down and self.on_abort is not None:
+                try:
+                    self.on_abort()
+                except Exception:
+                    logger.exception("splash abort handler failed")
+            was_down = down
+            time.sleep(0.05)
 
     # -- animation
     def start(self):
@@ -1197,7 +1272,9 @@ class busy:
         finally: progress.close()
     """
 
-    def __init__(self, root, message):
+    def __init__(self, root, message, on_abort=None, abort_hint="Press Esc to abort"):
+        """on_abort: optional callable run when the operator presses Esc. It is called from
+        a background thread (the Tk loop is blocked), so it must not touch widgets."""
         self.own = _Launch.splash is None
         if self.own:
             self.splash = Splash(root, message, modal=True)
@@ -1205,11 +1282,16 @@ class busy:
         else:
             self.splash = _Launch.splash
             self.splash.set_message(message)
+        self.abortable = on_abort is not None
+        if self.abortable:
+            self.splash.set_abortable(on_abort, abort_hint)
 
     def set_message(self, message):
         self.splash.set_message(message)
 
     def close(self):
+        if self.abortable:
+            self.splash.set_abortable(None)
         if self.own:
             self.splash.close()
 
