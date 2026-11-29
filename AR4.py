@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 
 ############################################################################
-## Version AR4 8.1                                         ############
+## Version AR4 8.2                                         ############
 ############################################################################
 """ AR4 - robot control software
     Copyright (c) 2024, Chris Annin
@@ -83,6 +83,9 @@
                         kinematics fallback when the compiled module is missing or stale. Splash runs in its own
                         process (keeps animating while loading / calibrating). Linux COM list shows USB ports only.
                         File dialogs, CAD deselect-on-click and the viewer no longer fight the rest of the UI.
+  VERSION 8.2 11/16/26 - AI Assist: tool stations (racks, tool list, fetch / return / hand-over), camera on J5,
+                        live camera reader (no stale photos), practice mode with virtual test objects and a box,
+                        Windows voice choice for spoken replies, scrolling settings pages.
 '''
 ##########################################################################
 
@@ -108,6 +111,10 @@ else:
     DIR = pathlib.Path(__file__).resolve().parent
 os.chdir(DIR)
 IS_WINDOWS = sys.platform.startswith("win")
+# A speech model shipped beside the program (the packaged build puts one in vosk_model\)
+# lets offline voice work on a PC that has never downloaded one.
+if (DIR / "vosk_model").is_dir():
+  os.environ.setdefault("VOSK_MODEL_PATH", str(DIR / "vosk_model"))
 
 from ARrobots.ARrobot import ARRobot, ARNano
 
@@ -132,14 +139,49 @@ logger.addHandler(console)
 logger.propagate = False
 
 # Function to log to Pane 8
+#
+# Never call Tk from a background thread here: a Tk call made off the main thread waits
+# for the main thread to run it, and while the main thread is blocked (serial wait during
+# calibration) that wait never ends - the logging lock stays held and every later log call,
+# on any thread, deadlocks. Background-thread rows are queued and inserted by the main thread.
+import queue as _queue
+import threading as _threading
+_pane8_pending = _queue.SimpleQueue()
+_pane8_pump_started = False
+
+def _pane8_insert(rows):
+    tab8.ElogView.insert(END, *rows)
+    tab8.ElogView.see(END)
+
+def _pane8_drain():
+    try:
+        while True:
+            _pane8_insert(_pane8_pending.get_nowait())
+    except _queue.Empty:
+        pass
+
+def _pane8_pump():
+    try:
+        _pane8_drain()
+        tab8.ElogView.after(250, _pane8_pump)
+    except tk.TclError:
+        pass  # widget gone (shutting down)
+
 def pane8_log(message):
+    global _pane8_pump_started
     if tab8 and hasattr(tab8, "ElogView"):
       Curtime = datetime.now().strftime("%B %d %Y - %I:%M%p")
+      lines = str(message).splitlines() or [""]
+      rows = [f"{Curtime} - {lines[0]}"] + ["      " + l for l in lines[1:]]
+      if _threading.current_thread() is not _threading.main_thread():
+          _pane8_pending.put(rows)
+          return
       try:
-          # Schedule insertion on Tkinter main thread
-          lines = str(message).splitlines() or [""]
-          rows = [f"{Curtime} - {lines[0]}"] + ["      " + l for l in lines[1:]]
-          tab8.ElogView.after(0, lambda: (tab8.ElogView.insert(END, *rows), tab8.ElogView.see(END)))
+          _pane8_drain()
+          _pane8_insert(rows)
+          if not _pane8_pump_started:
+              _pane8_pump_started = True
+              tab8.ElogView.after(250, _pane8_pump)
       except tk.TclError:
           pass  # widget likely gone
 
@@ -199,6 +241,11 @@ LabelFrame = ttk.LabelFrame
 
 # MODERN UI PATCH v1
 import ar4_ui as ui   # themes, fonts, header bar, splash (see ar4_ui.py / assets/)
+import ar4_ai        # natural-language robot control: agent loop, voice in/out (AI Assist tab)
+import ar4_camcal    # camera-to-robot geometry + calibration fit (AI Assist tab)
+import ar4_stations  # tool racks + tool list for the AI (AI Assist tab, Stations page)
+import ar4_trace     # step-by-step record of each AI command (AI thinking window)
+import ar4_rl        # grip training by trial and error (Grip training window)
 
 import tkinter.messagebox
 from PIL import Image, ImageTk
@@ -229,7 +276,7 @@ try:
 except Exception as _kin_err:
   import ARrobots.robot_kinematics_py as kinematics
   logger.warning(f"Compiled kinematics module not used ({_kin_err}); using the pure-Python solver")
-from ARrobots.Calibration import load_calibration, save_calibration
+from ARrobots.Calibration import load_calibration, save_calibration, strip_secrets
 from ARrobots.HMI.Calibration import apply_calibration
 import json
 
@@ -325,6 +372,36 @@ def ask_open_file(**kw):
     RUN['dialog_open'] = False
 
 
+class _GUITHREADINFO(ctypes.Structure):
+  _fields_ = [("cbSize", ctypes.c_ulong), ("flags", ctypes.c_ulong),
+              ("hwndActive", ctypes.c_void_p), ("hwndFocus", ctypes.c_void_p),
+              ("hwndCapture", ctypes.c_void_p), ("hwndMenuOwner", ctypes.c_void_p),
+              ("hwndMoveSize", ctypes.c_void_p), ("hwndCaret", ctypes.c_void_p),
+              ("rcCaret", ctypes.c_long * 4)]
+
+
+def dropdown_open():
+  """True while a dropdown or popup menu is up on Windows. Call from the Tk thread.
+
+  An OptionMenu is a native menu that runs its own modal message loop, and Tk keeps firing
+  `after` timers from inside it, so the viewer loop was running in the middle of the menu.
+  Same conflict as ask_open_file, but menus have no single call to wrap, so ask Windows.
+  A ttk.Combobox list is a Tk window instead: it holds the grab while it is posted."""
+  if not IS_WINDOWS:
+    return False
+  try:
+    if ".popdown" in str(root.tk.call("grab", "current")):
+      return True
+    info = _GUITHREADINFO()
+    info.cbSize = ctypes.sizeof(info)
+    thread_id = ctypes.windll.kernel32.GetCurrentThreadId()
+    if ctypes.windll.user32.GetGUIThreadInfo(thread_id, ctypes.byref(info)):
+      return bool(info.flags & (0x04 | 0x10))   # GUI_INMENUMODE | GUI_POPUPMENUMODE
+  except Exception as e:
+    logger.debug(f"Could not check for an open dropdown: {e}")
+  return False
+
+
 def open_camera(source):
   """Open a camera with the best backend for this OS (DirectShow on Windows, V4L2 on
   Linux), falling back to OpenCV's default backend."""
@@ -401,7 +478,7 @@ os.chdir(DIR)
 RUN['cropping'] = False
 
 root = Tk(className="AR4")
-root.wm_title("AR4 Robot Control 8.1")
+root.wm_title("AR4 Robot Control 8.2")
 ui.init(root)                            # fonts, icon, themes + styles: before any widget
 splash = ui.show_launch_splash(root)     # main window stays hidden until startup is done
 
@@ -486,6 +563,9 @@ nb.add(tab6, text='Vision')
 
 tab7 = ttk_bootstrap.Frame(nb)
 nb.add(tab7, text='G-Code')
+
+tabAI = ttk_bootstrap.Frame(nb)
+nb.add(tabAI, text='AI Robot Control')
 
 tab8 = ttk_bootstrap.Frame(nb)
 nb.add(tab8, text='Log')
@@ -3938,6 +4018,7 @@ class CustomInteractorStyle(vtk.vtkInteractorStyleTrackballCamera):
     _press_pos = None
     _ctrl = False
     _dragging_gizmo = False
+    _dragging_obj = False             # Ctrl + drag of an AI practice part (RUN['vr_drag'])
 
     def __init__(self, renderer):
         super().__init__()
@@ -3945,6 +4026,7 @@ class CustomInteractorStyle(vtk.vtkInteractorStyleTrackballCamera):
         self._press_pos = None
         self._ctrl = False
         self._dragging_gizmo = False
+        self._dragging_obj = False
         self.AddObserver("LeftButtonPressEvent", self.on_left_button_down)
         self.AddObserver("LeftButtonReleaseEvent", self.on_left_button_up)
         self.AddObserver("MouseMoveEvent", self.on_mouse_move)
@@ -3966,6 +4048,17 @@ class CustomInteractorStyle(vtk.vtkInteractorStyleTrackballCamera):
     def on_left_button_down(self, obj, event):
         iren = self.GetInteractor()
         x, y = iren.GetEventPosition()
+        drag = RUN.get('vr_drag')
+        if iren.GetControlKey() and drag is not None:
+            try:
+                grabbed = drag['begin'](x, y)
+            except Exception as e:
+                logger.debug(f"practice drag failed: {e}")
+                grabbed = False
+            if grabbed:
+                self._dragging_obj = True
+                self._press_pos = None
+                return                              # don't rotate the camera
         if gizmo_try_begin_drag(x, y, world=bool(iren.GetAltKey())):
             self._dragging_gizmo = True
             self._press_pos = None
@@ -3975,6 +4068,12 @@ class CustomInteractorStyle(vtk.vtkInteractorStyleTrackballCamera):
         self.OnLeftButtonDown()
 
     def on_mouse_move(self, obj, event):
+        if self._dragging_obj:
+            try:
+                RUN['vr_drag']['move'](*self.GetInteractor().GetEventPosition())
+            except Exception as e:
+                logger.debug(f"practice drag failed: {e}")
+            return
         if self._dragging_gizmo:
             iren = self.GetInteractor()
             x, y = iren.GetEventPosition()
@@ -3983,6 +4082,13 @@ class CustomInteractorStyle(vtk.vtkInteractorStyleTrackballCamera):
         self.OnMouseMove()
 
     def on_left_button_up(self, obj, event):
+        if self._dragging_obj:
+            self._dragging_obj = False
+            try:
+                RUN['vr_drag']['end'](*self.GetInteractor().GetEventPosition())
+            except Exception as e:
+                logger.debug(f"practice drag failed: {e}")
+            return
         if self._dragging_gizmo:
             self._dragging_gizmo = False
             gizmo_end_drag()
@@ -4102,8 +4208,9 @@ def update_vtk(render_window, root_widget):
         except Exception as e:
             logger.debug(f"VTK ProcessEvents failed: {e}")
     if RUN['vtk_running']:
-        if RUN.get('dialog_open'):
-            # a native file dialog is up: leave the message loop to it (see ask_open_file)
+        if RUN.get('dialog_open') or dropdown_open():
+            # a native file dialog or dropdown is up: leave the message loop to it
+            # (see ask_open_file, dropdown_open). The viewer catches up when it closes.
             root_widget.after(100, lambda: update_vtk(RUN['render_window'], root_widget))
             return
         process_vr_events()
@@ -4125,6 +4232,11 @@ def update_vtk(render_window, root_widget):
             update_joint_angles()
             update_tcp_marker()
             gizmo_sync()
+            for _hook in RUN.get('vr_hooks', ()):     # e.g. AI test object held by the gripper
+                try:
+                    _hook()
+                except Exception as e:
+                    logger.debug(f"viewer hook failed: {e}")
             t0 = time.monotonic()
             try:
                 request_render()
@@ -12187,11 +12299,53 @@ def _with_calibration_splash(title, fn):
   def wrapped(*a, **k):
     if RUN['offlineMode'] or RUN.get('robot') is None:
       return fn(*a, **k)
-    progress = ui.busy(root, f"{title} - the robot is moving to its limit switches")
+    robot = RUN['robot']
+    aborted = threading.Event()
+
+    def on_abort():
+      # Runs on the splash reader thread. It only flags the request: the thread waiting in
+      # robot.command() sees it within a few ms and sends {"cmd":"stop"} itself. The
+      # firmware halts the calibration and replies with robot_pos, ending the wait; if it
+      # does not reply within 3 s, command() gives up so the program never hangs.
+      # No logging or Tk calls here: this thread must never wait on the blocked main thread.
+      if aborted.is_set():
+        return
+      robot.request_abort()
+      aborted.set()
+      RUN['estopActive'] = True          # stops calRobotAll from starting stage 2
+
+    robot.abortable = True
+    robot.abort_unconfirmed = False
+    robot._abort_req.clear()
+    progress = ui.busy(root, f"{title} - the robot is moving to its limit switches",
+                       on_abort=on_abort,
+                       abort_hint="Press Esc to stop and abort the calibration")
     try:
-      return fn(*a, **k)
+      result = fn(*a, **k)
     finally:
+      robot.abortable = False
+      robot._abort_req.clear()
       progress.close()
+    if aborted.is_set():
+      logger.warning(f"{title}: Esc pressed - abort requested by the operator")
+    if robot.abort_unconfirmed:
+      message = (f"{title} ABORT NOT CONFIRMED - robot may still be moving, use the E-stop. "
+                 "Check the Teensy has the latest firmware")
+      almStatusLab.config(text=message, style="Alarm.TLabel")
+      almStatusLab2.config(text=message, style="Alarm.TLabel")
+      logger.error(message)
+    elif aborted.is_set():
+      message = f"{title} aborted by operator - robot is NOT calibrated"
+      almStatusLab.config(text=message, style="Alarm.TLabel")
+      almStatusLab2.config(text=message, style="Alarm.TLabel")
+      logger.error(message)
+    if aborted.is_set():
+      try:
+        value = tab8.ElogView.get(0, END)
+        pickle.dump(value, open("ErrorLog", "wb"))
+      except Exception:
+        pass
+    return result
   wrapped.__name__ = fn.__name__
   wrapped.__wrapped__ = fn
   return wrapped
@@ -13635,7 +13789,7 @@ def update_defaults_from_arconfig():
                 data = json.load(src)
 
             with open("defaults.json", "w") as dst:
-                json.dump(data, dst, indent=4)
+                json.dump(strip_secrets(data), dst, indent=4)   # never copy API keys
 
             logger.info("defaults.json updated from ARconfig.json")
     except Exception as e:
@@ -13754,6 +13908,12 @@ def ErrorHandler(response):
         stopProg()
       root.after(0, lambda: set_offline_mode(True, reset_pose=False))
       message = "Robot not connected - select the COM port or use offline mode"
+      messages.append(message)
+      alarm_message = message
+
+    ## OPERATOR ABORT - stopped waiting for the robot's reply (see ARRobot.request_abort)
+    elif code == "AB":
+      message = "Aborted by operator - robot did not confirm the stop"
       messages.append(message)
       alarm_message = message
 
@@ -15431,18 +15591,22 @@ leftPanel.grid_columnconfigure(1, weight=1)
 
 # Row 0: Program label and entry (with more top padding)
 ProgLab = Label(leftPanel, text="Program:")
-ProgLab.grid(row=0, column=0, sticky="w", padx=5, pady=(8, 2))
+ProgLab.grid(row=0, column=0, sticky="w", padx=5, pady=(4, 2))
 
 ProgEntryField = Entry(leftPanel, width=15, justify="center")
-ProgEntryField.grid(row=0, column=1, sticky="ew", padx=5, pady=(8, 2))
+ProgEntryField.grid(row=0, column=1, sticky="ew", padx=5, pady=(4, 2))
 
-# Row 1: Load button
-loadBut = ttk.Button(leftPanel, text="Load", command=loadProg)
-loadBut.grid(row=1, column=0, columnspan=2, sticky="ew", padx=5, pady=2)
+# Row 1: Load and New Prog buttons side by side (keeps the panel short enough not to scroll)
+_progButs = Frame(leftPanel)
+_progButs.grid(row=1, column=0, columnspan=2, sticky="ew", padx=5, pady=2)
+_progButs.grid_columnconfigure(0, weight=1, uniform="progbuts")
+_progButs.grid_columnconfigure(1, weight=1, uniform="progbuts")
 
-# Row 2: New Prog button
-savProg = ttk.Button(leftPanel, text="New Prog", command=CreateProg)
-savProg.grid(row=2, column=0, columnspan=2, sticky="ew", padx=5, pady=2)
+loadBut = ttk.Button(_progButs, text="Load", command=loadProg)
+loadBut.grid(row=0, column=0, sticky="ew", padx=(0, 2))
+
+savProg = ttk.Button(_progButs, text="New Prog", command=CreateProg)
+savProg.grid(row=0, column=1, sticky="ew", padx=(2, 0))
 
 # Row 3: Incremental Jog checkbox and entry field
 IncJogCbut = Checkbutton(leftPanel, text="Inc Jog", variable=RUN['IncJogStat'])
@@ -15461,15 +15625,11 @@ curRowEntryField.grid(row=4, column=1, sticky="ew", padx=5, pady=2)
 # Row 5: Motion controls frame (with Xbox button at bottom)
 
 
-print("LabelFrame =", LabelFrame)
-print("LabelFrame module =", LabelFrame.__module__)
-print("ttk_bootstrap.LabelFrame =", ttk_bootstrap.LabelFrame)
-print("ttk.LabelFrame =", ttk.LabelFrame)
 
 
 
 speedFrame = LabelFrame(leftPanel, text="Motion", padding=5)
-speedFrame.grid(row=5, column=0, columnspan=2, sticky="ew", padx=5, pady=5)
+speedFrame.grid(row=5, column=0, columnspan=2, sticky="ew", padx=5, pady=(4, 2))
 
 speedFrame.grid_columnconfigure(1, weight=1)
 
@@ -15525,7 +15685,7 @@ xboxBut.grid(row=5, column=0, columnspan=3, pady=(5, 0))
 
 # Row 6: Virtual controls frame
 virtualFrame = LabelFrame(leftPanel, text="Virtual", padding=5)
-virtualFrame.grid(row=6, column=0, columnspan=2, sticky="ew", padx=5, pady=5)
+virtualFrame.grid(row=6, column=0, columnspan=2, sticky="ew", padx=5, pady=2)
 
 virtualFrame.grid_columnconfigure(0, weight=1)
 
@@ -15534,13 +15694,11 @@ virtRobBut.grid(row=0, column=0, sticky="ew", padx=2, pady=2)
 
 offline_button = ttk.Button(virtualFrame, text="Run Offline", width=20, command=toggle_offline_mode, style="Online.TButton")
 offline_button.grid(row=1, column=0, sticky="ew", padx=2, pady=2)
-
-clearNodesBut = ttk.Button(virtualFrame, text="Clear Nodes", command=clear_nodes)
-clearNodesBut.grid(row=2, column=0, sticky="ew", padx=2, pady=2)
+# (Clear Nodes lives in the virtual robot window, with the other node tools)
 
 # Row 7: Position Commands frame
 posFrame = LabelFrame(leftPanel, text="Position Commands", padding=5)
-posFrame.grid(row=7, column=0, columnspan=2, sticky="new", padx=5, pady=(2, 5))
+posFrame.grid(row=7, column=0, columnspan=2, sticky="new", padx=5, pady=2)
 
 posFrame.grid_columnconfigure(0, weight=1)
 
@@ -15567,7 +15725,7 @@ autoCalBut.grid(row=5, column=0, sticky="ew", padx=2, pady=2)
 
 # Row 8: Vision container
 visionFrame = LabelFrame(leftPanel, text="Vision", padding=5)
-visionFrame.grid(row=8, column=0, columnspan=2, sticky="ew", padx=5, pady=(2, 5))
+visionFrame.grid(row=8, column=0, columnspan=2, sticky="ew", padx=5, pady=2)
 
 visionFrame.grid_columnconfigure(0, weight=1)
 visionFrame.grid_columnconfigure(1, weight=1)
@@ -15581,20 +15739,18 @@ camOnBut.grid(row=0, column=0, columnspan=2, sticky="ew", padx=2, pady=2)
 camOffBut = ttk.Button(visionFrame, text="Camera Off", command=cameraOff)
 camOffBut.grid(row=0, column=2, columnspan=2, sticky="ew", padx=2, pady=2)
 
-# Row 1: Vision Find button
+# Rows 1-2: Vision Find button, with the Pass Tab / Fail Tab boxes beside it
 visFindBut = ttk.Button(visionFrame, text="Vision Find", command=insertvisFind)
-visFindBut.grid(row=1, column=0, columnspan=2, sticky="ew", padx=2, pady=(5, 2))
+visFindBut.grid(row=1, column=0, rowspan=2, columnspan=2, sticky="ew", padx=2, pady=(4, 2))
 
-# Row 2: Pass Tab and Fail Tab labels
-Label(visionFrame, text="Pass Tab", font=ui.F(8)).grid(row=2, column=0, sticky="e", padx=(2, 1))
-Label(visionFrame, text="Fail Tab", font=ui.F(8)).grid(row=2, column=1, sticky="w", padx=(1, 2))
+Label(visionFrame, text="Pass Tab", font=ui.F(8)).grid(row=1, column=2, sticky="s", padx=(2, 1), pady=(2, 0))
+Label(visionFrame, text="Fail Tab", font=ui.F(8)).grid(row=1, column=3, sticky="s", padx=(1, 2), pady=(2, 0))
 
-# Row 3: Pass Tab and Fail Tab entry fields
 visPassEntryField = Entry(visionFrame, width=6, justify="center")
-visPassEntryField.grid(row=3, column=0, sticky="ew", padx=(2, 1), pady=(0, 2))
+visPassEntryField.grid(row=2, column=2, sticky="ew", padx=(2, 1), pady=(0, 2))
 
 visFailEntryField = Entry(visionFrame, width=6, justify="center")
-visFailEntryField.grid(row=3, column=1, sticky="ew", padx=(1, 2), pady=(0, 2))
+visFailEntryField.grid(row=2, column=3, sticky="ew", padx=(1, 2), pady=(0, 2))
 
 # Vision Find additional fields (placeholders - full UI on Tab 6)
 VisBacColorEntryField = Entry(tab1, width=6)  # Hidden, used by insertvisFind
@@ -15604,7 +15760,7 @@ VisScoreEntryField.insert(0, "85")  # Default score threshold
 
 # Row 9: Wait container
 waitContainer = LabelFrame(leftPanel, text="Wait - Stop", padding=5)
-waitContainer.grid(row=9, column=0, columnspan=2, sticky="ew", padx=5, pady=(2, 5))
+waitContainer.grid(row=9, column=0, columnspan=2, sticky="ew", padx=5, pady=2)
 
 waitContainer.grid_columnconfigure(0, weight=1)
 waitContainer.grid_columnconfigure(1, weight=0)
@@ -16197,6 +16353,95 @@ ZcurEntryField, ZjogNegBut, ZjogPosBut = create_cart_control(CartjogFrame, 0, 2,
 RzcurEntryField, RzjogNegBut, RzjogPosBut = create_cart_control(CartjogFrame, 0, 3, "Rz")
 RycurEntryField, RyjogNegBut, RyjogPosBut = create_cart_control(CartjogFrame, 0, 4, "Ry")
 RxcurEntryField, RxjogNegBut, RxjogPosBut = create_cart_control(CartjogFrame, 0, 5, "Rx")
+
+# ---- type a value + Enter = move there --------------------------------------------------------
+# The current-position boxes (J1-J6 and X Y Z Rz Ry Rx) double as targets: type a value and
+# press Enter to move. Leaving the box (or Esc) puts the robot's current value back without
+# moving, so a half-typed number never moves the arm.
+_POS_ENTRY_CAL = {}          # entry -> CAL key holding the robot's current value
+
+
+def _pos_entry_restore(entry):
+  entry.delete(0, 'end')
+  entry.insert(0, str(CAL.get(_POS_ENTRY_CAL[entry], '')))
+
+
+def _pos_entry_value(entry):
+  """Typed number, or None (with the box restored and an alarm shown)."""
+  try:
+    return float(entry.get().strip())
+  except ValueError:
+    almStatusLab.config(text="Enter a number", style="Alarm.TLabel")
+    almStatusLab2.config(text="Enter a number", style="Alarm.TLabel")
+    _pos_entry_restore(entry)
+    return None
+
+
+def _pos_entry_busy():
+  if getattr(tab1, 'runTrue', 0) == 1:
+    almStatusLab.config(text="Stop the program before moving the robot by hand", style="Alarm.TLabel")
+    almStatusLab2.config(text="Stop the program before moving the robot by hand", style="Alarm.TLabel")
+    return True
+  return False
+
+
+def _joint_entry_move(n, entry):
+  target = _pos_entry_value(entry)
+  if target is None:
+    return 'break'
+  if _pos_entry_busy():
+    _pos_entry_restore(entry)
+    return 'break'
+  lo, hi = -float(CAL[f'J{n}NegLim']), float(CAL[f'J{n}PosLim'])
+  if not lo <= target <= hi:
+    msg = f"J{n} {target:g} is outside its limits ({lo:g} to {hi:g})"
+    almStatusLab.config(text=msg, style="Alarm.TLabel")
+    almStatusLab2.config(text=msg, style="Alarm.TLabel")
+    _pos_entry_restore(entry)
+    return 'break'
+  delta = round(target - float(CAL[f'J{n}AngCur']), 3)
+  if delta:
+    RUN['forceDisplayPosition'] = True
+    (globals()[f'J{n}jogPos'] if delta > 0 else globals()[f'J{n}jogNeg'])(abs(delta))
+  root.focus_set()             # leave the box so the robot's reported value shows again
+  return 'break'
+
+
+_CART_ORDER = ('X', 'Y', 'Z', 'Rz', 'Ry', 'Rx')
+
+
+def _cart_entry_move(axis, entry):
+  target = _pos_entry_value(entry)
+  if target is None:
+    return 'break'
+  if _pos_entry_busy():
+    _pos_entry_restore(entry)
+    return 'break'
+  pose = [float(CAL[f'{a}curPos']) for a in _CART_ORDER]
+  i = _CART_ORDER.index(axis)
+  if abs(pose[i] - target) > 1e-6:
+    pose[i] = target
+    RUN['forceDisplayPosition'] = True
+    _move_j_to_pose(pose)
+  root.focus_set()
+  return 'break'
+
+
+def _bind_pos_entry(entry, cal_key, on_enter):
+  _POS_ENTRY_CAL[entry] = cal_key
+  entry.bind('<Return>', lambda _e: on_enter(entry))
+  entry.bind('<KP_Enter>', lambda _e: on_enter(entry))
+  entry.bind('<Escape>', lambda _e: (_pos_entry_restore(entry), root.focus_set()))
+  entry.bind('<FocusOut>', lambda _e: _pos_entry_restore(entry), add='+')
+
+
+for _n in range(1, 7):
+  _bind_pos_entry(globals()[f'J{_n}curAngEntryField'], f'J{_n}AngCur',
+                  lambda e, n=_n: _joint_entry_move(n, e))
+for _a in _CART_ORDER:
+  _bind_pos_entry(globals()[f'{_a}curEntryField'], f'{_a}curPos',
+                  lambda e, a=_a: _cart_entry_move(a, e))
+del _n, _a
 
 # Bind cartesian button events
 
@@ -17161,64 +17406,65 @@ main_color_dropdown.grid(row=2, column=0, columnspan=2, sticky="ew", padx=2, pad
 virtualImportFrame = LabelFrame(tab2, text="Virtual Import", padding=10)
 virtualImportFrame.grid(row=1, column=5, sticky="nsew", padx=5, pady=5)
 
-virtualImportFrame.grid_columnconfigure(0, weight=1)
+virtualImportFrame.grid_columnconfigure(0, weight=0)
+virtualImportFrame.grid_columnconfigure(1, weight=1)
 
 # Import 3D button
 importSTLBut = ttk.Button(virtualImportFrame, text="Import 3D File", command=lambda: import_3d_file(False))
-importSTLBut.grid(row=0, column=0, sticky="ew", padx=5, pady=5)
+importSTLBut.grid(row=0, column=0, columnspan=2, sticky="ew", padx=5, pady=5)
 
 # Imported CAD List
 fileNameLab = Label(virtualImportFrame, text="Imported CAD")
-fileNameLab.grid(row=1, column=0, sticky="w", padx=5, pady=(10, 2))
+fileNameLab.grid(row=1, column=0, columnspan=2, sticky="w", padx=5, pady=(10, 2))
 
 importedCadList = Listbox(virtualImportFrame, height=6, exportselection=False)
 ui.style_listbox(importedCadList, mono=False)
-importedCadList.grid(row=2, column=0, sticky="nsew", padx=5, pady=2)
+importedCadList.grid(row=2, column=0, columnspan=2, sticky="nsew", padx=5, pady=2)
 importedCadList.bind("<<ListboxSelect>>", on_imported_cad_selected)
 
 # X Position
 xPosLab = Label(virtualImportFrame, text="X Position")
-xPosLab.grid(row=3, column=0, sticky="w", padx=5, pady=(5, 1))
+xPosLab.grid(row=3, column=0, sticky="w", padx=5, pady=1)
 x_entry = Entry(virtualImportFrame, textvariable=x_var, width=10)
-x_entry.grid(row=4, column=0, sticky="w", padx=5, pady=(0, 1))
+x_entry.grid(row=3, column=1, sticky="w", padx=5, pady=1)
 
 # Y Position
 yPosLab = Label(virtualImportFrame, text="Y Position")
-yPosLab.grid(row=5, column=0, sticky="w", padx=5, pady=(5, 1))
+yPosLab.grid(row=4, column=0, sticky="w", padx=5, pady=1)
 y_entry = Entry(virtualImportFrame, textvariable=y_var, width=10)
-y_entry.grid(row=6, column=0, sticky="w", padx=5, pady=(0, 1))
+y_entry.grid(row=4, column=1, sticky="w", padx=5, pady=1)
 
 # Z Position
 zPosLab = Label(virtualImportFrame, text="Z Position")
-zPosLab.grid(row=7, column=0, sticky="w", padx=5, pady=(5, 1))
+zPosLab.grid(row=5, column=0, sticky="w", padx=5, pady=1)
 z_entry = Entry(virtualImportFrame, textvariable=z_var, width=10)
-z_entry.grid(row=8, column=0, sticky="w", padx=5, pady=(0, 1))
+z_entry.grid(row=5, column=1, sticky="w", padx=5, pady=1)
 
 # X Rotation
 xRotLab = Label(virtualImportFrame, text="X Rotation")
-xRotLab.grid(row=9, column=0, sticky="w", padx=5, pady=(5, 1))
+xRotLab.grid(row=6, column=0, sticky="w", padx=5, pady=1)
 rx_entry = Entry(virtualImportFrame, textvariable=rx_var, width=10)
-rx_entry.grid(row=10, column=0, sticky="w", padx=5, pady=(0, 1))
+rx_entry.grid(row=6, column=1, sticky="w", padx=5, pady=1)
 
 # Y Rotation
 yRotLab = Label(virtualImportFrame, text="Y Rotation")
-yRotLab.grid(row=11, column=0, sticky="w", padx=5, pady=(5, 1))
+yRotLab.grid(row=7, column=0, sticky="w", padx=5, pady=1)
 ry_entry = Entry(virtualImportFrame, textvariable=ry_var, width=10)
-ry_entry.grid(row=12, column=0, sticky="w", padx=5, pady=(0, 1))
+ry_entry.grid(row=7, column=1, sticky="w", padx=5, pady=1)
 
 # Z Rotation
 zRotLab = Label(virtualImportFrame, text="Z Rotation")
-zRotLab.grid(row=13, column=0, sticky="w", padx=5, pady=(5, 1))
+zRotLab.grid(row=8, column=0, sticky="w", padx=5, pady=1)
 rz_entry = Entry(virtualImportFrame, textvariable=rz_var, width=10)
-rz_entry.grid(row=14, column=0, sticky="w", padx=5, pady=(0, 1))
+rz_entry.grid(row=8, column=1, sticky="w", padx=5, pady=1)
 
 # Update Position button
 updatePosBut = ttk.Button(virtualImportFrame, text="Update Position", command=update_stl_transform)
-updatePosBut.grid(row=15, column=0, sticky="ew", padx=5, pady=(5, 4))
+updatePosBut.grid(row=9, column=0, columnspan=2, sticky="ew", padx=5, pady=(5, 4))
 
 # Delete CAD button
 delete_cad_btn = ttk.Button(virtualImportFrame, text="Delete CAD", command=delete_selected_imported_cad)
-delete_cad_btn.grid(row=16, column=0, sticky="ew", padx=5, pady=(0, 4))
+delete_cad_btn.grid(row=10, column=0, columnspan=2, sticky="ew", padx=5, pady=(0, 4))
 
 # Attach button
 attachBtn = ttk.Button(
@@ -17226,7 +17472,7 @@ attachBtn = ttk.Button(
     text="Attach",
     command=lambda: attachtogripper(importedCadList.get(importedCadList.curselection()[0])) if importedCadList.curselection() else logger.warning("No CAD object selected.")
 )
-attachBtn.grid(row=17, column=0, sticky="ew", padx=5, pady=(0, 4))
+attachBtn.grid(row=11, column=0, columnspan=2, sticky="ew", padx=5, pady=(0, 4))
 
 # Detach button
 detachBtn = ttk.Button(
@@ -17234,7 +17480,7 @@ detachBtn = ttk.Button(
     text="Detach",
     command=lambda: detachfromgripper(importedCadList.get(importedCadList.curselection()[0])) if importedCadList.curselection() else logger.warning("No CAD object selected.")
 )
-detachBtn.grid(row=18, column=0, sticky="ew", padx=5, pady=(0, 4))
+detachBtn.grid(row=12, column=0, columnspan=2, sticky="ew", padx=5, pady=(0, 4))
 
 
 
@@ -17246,15 +17492,17 @@ detachBtn.grid(row=18, column=0, sticky="ew", padx=5, pady=(0, 4))
 toolImportFrame = LabelFrame(tab2, text="Tool Import", padding=10)
 toolImportFrame.grid(row=1, column=6, sticky="nsew", padx=5, pady=5)
 
+toolImportFrame.grid_columnconfigure(1, weight=1)
+
 Tool_importSTLBut = ttk.Button(
     toolImportFrame,
     text="Import Tool",
     command=import_eoat_file
 )
-Tool_importSTLBut.grid(row=0, column=0, sticky="ew", padx=5, pady=5)
+Tool_importSTLBut.grid(row=0, column=0, columnspan=2, sticky="ew", padx=5, pady=5)
 
 toolNameLab = Label(toolImportFrame, text="Current Tool")
-toolNameLab.grid(row=1, column=0, sticky="w", padx=5, pady=(10, 2))
+toolNameLab.grid(row=1, column=0, columnspan=2, sticky="w", padx=5, pady=(10, 2))
 
 tool_name_entry = Entry(
     toolImportFrame,
@@ -17262,37 +17510,37 @@ tool_name_entry = Entry(
     width=20,
     state="readonly"
 )
-tool_name_entry.grid(row=2, column=0, sticky="ew", padx=5, pady=2)
+tool_name_entry.grid(row=2, column=0, columnspan=2, sticky="ew", padx=5, pady=2)
 
 toolXLab = Label(toolImportFrame, text="X Offset")
-toolXLab.grid(row=3, column=0, sticky="w", padx=5, pady=(10, 2))
+toolXLab.grid(row=3, column=0, sticky="w", padx=5, pady=2)
 tool_x_entry = Entry(toolImportFrame, textvariable=tool_x_var, width=10)
-tool_x_entry.grid(row=4, column=0, sticky="w", padx=5, pady=2)
+tool_x_entry.grid(row=3, column=1, sticky="w", padx=5, pady=2)
 
 toolYLab = Label(toolImportFrame, text="Y Offset")
-toolYLab.grid(row=5, column=0, sticky="w", padx=5, pady=(10, 2))
+toolYLab.grid(row=4, column=0, sticky="w", padx=5, pady=2)
 tool_y_entry = Entry(toolImportFrame, textvariable=tool_y_var, width=10)
-tool_y_entry.grid(row=6, column=0, sticky="w", padx=5, pady=2)
+tool_y_entry.grid(row=4, column=1, sticky="w", padx=5, pady=2)
 
 toolZLab = Label(toolImportFrame, text="Z Offset")
-toolZLab.grid(row=7, column=0, sticky="w", padx=5, pady=(10, 2))
+toolZLab.grid(row=5, column=0, sticky="w", padx=5, pady=2)
 tool_z_entry = Entry(toolImportFrame, textvariable=tool_z_var, width=10)
-tool_z_entry.grid(row=8, column=0, sticky="w", padx=5, pady=2)
+tool_z_entry.grid(row=5, column=1, sticky="w", padx=5, pady=2)
 
 toolRXLab = Label(toolImportFrame, text="X Rotation")
-toolRXLab.grid(row=9, column=0, sticky="w", padx=5, pady=(10, 2))
+toolRXLab.grid(row=6, column=0, sticky="w", padx=5, pady=2)
 tool_rx_entry = Entry(toolImportFrame, textvariable=tool_rx_var, width=10)
-tool_rx_entry.grid(row=10, column=0, sticky="w", padx=5, pady=2)
+tool_rx_entry.grid(row=6, column=1, sticky="w", padx=5, pady=2)
 
 toolRYLab = Label(toolImportFrame, text="Y Rotation")
-toolRYLab.grid(row=11, column=0, sticky="w", padx=5, pady=(10, 2))
+toolRYLab.grid(row=7, column=0, sticky="w", padx=5, pady=2)
 tool_ry_entry = Entry(toolImportFrame, textvariable=tool_ry_var, width=10)
-tool_ry_entry.grid(row=12, column=0, sticky="w", padx=5, pady=2)
+tool_ry_entry.grid(row=7, column=1, sticky="w", padx=5, pady=2)
 
 toolRZLab = Label(toolImportFrame, text="Z Rotation")
-toolRZLab.grid(row=13, column=0, sticky="w", padx=5, pady=(10, 2))
+toolRZLab.grid(row=8, column=0, sticky="w", padx=5, pady=2)
 tool_rz_entry = Entry(toolImportFrame, textvariable=tool_rz_var, width=10)
-tool_rz_entry.grid(row=14, column=0, sticky="w", padx=5, pady=2)
+tool_rz_entry.grid(row=8, column=1, sticky="w", padx=5, pady=2)
 
 def update_tool_transform():
     actor = RUN.get('tool_actor')
@@ -17332,7 +17580,7 @@ updateToolBut = ttk.Button(
     text="Update Tool Position",
     command=update_tool_transform
 )
-updateToolBut.grid(row=15, column=0, sticky="ew", padx=5, pady=(10, 5))
+updateToolBut.grid(row=9, column=0, columnspan=2, sticky="ew", padx=5, pady=(10, 5))
 
 
 def remove_tool_cad():
@@ -17363,7 +17611,7 @@ removeToolBut = ttk.Button(
     text="Remove Tool",
     command=remove_tool_cad
 )
-removeToolBut.grid(row=16, column=0, sticky="ew", padx=5, pady=5)
+removeToolBut.grid(row=10, column=0, columnspan=2, sticky="ew", padx=5, pady=5)
 
 
 
@@ -17865,7 +18113,7 @@ externalAxesFrame.grid_columnconfigure(1, weight=1)  # Entry fields
 
 # --- 7th Axis Calibration ---
 axis7Lab = Label(externalAxesFrame, font=ui.F(10, "bold"), text="7th Axis Calibration")
-axis7Lab.grid(row=0, column=0, columnspan=2, sticky="w", padx=5, pady=(5, 10))
+axis7Lab.grid(row=0, column=0, columnspan=2, sticky="w", padx=5, pady=(2, 4))
 
 axis7lengthLab = Label(externalAxesFrame, text="7th Axis Length:")
 axis7lengthLab.grid(row=1, column=0, sticky="e", padx=5, pady=2)
@@ -17882,18 +18130,19 @@ axis7stepsLab.grid(row=3, column=0, sticky="e", padx=5, pady=2)
 axis7stepsEntryField = Entry(externalAxesFrame, width=5, justify="center")
 axis7stepsEntryField.grid(row=3, column=1, sticky="w", padx=5, pady=2)
 
-J7zerobut = Button(externalAxesFrame, text="Set Axis 7 Calibration to Zero", width=28, command=zeroAxis7)
-J7zerobut.grid(row=4, column=0, columnspan=2, sticky="ew", padx=5, pady=2)
+# the two buttons side by side keep the tab short enough not to scroll
+J7zerobut = Button(externalAxesFrame, text="Set Cal to Zero", command=zeroAxis7)
+J7zerobut.grid(row=4, column=0, sticky="ew", padx=(5, 2), pady=2)
 
-J7calbut = Button(externalAxesFrame, text="Autocalibrate Axis 7", width=28, command=calRobotJ7)
-J7calbut.grid(row=5, column=0, columnspan=2, sticky="ew", padx=5, pady=2)
+J7calbut = Button(externalAxesFrame, text="Autocalibrate", command=calRobotJ7)
+J7calbut.grid(row=4, column=1, sticky="ew", padx=(2, 5), pady=2)
 
 axis7pinsetLab = Label(externalAxesFrame, font=ui.F(8), text="StepPin = 12 / DirPin = 13 / CalPin = 36")
-axis7pinsetLab.grid(row=6, column=0, columnspan=2, sticky="w", padx=5, pady=(2, 15))
+axis7pinsetLab.grid(row=6, column=0, columnspan=2, sticky="w", padx=5, pady=(2, 8))
 
 # --- 8th Axis Calibration ---
 axis8Lab = Label(externalAxesFrame, font=ui.F(10, "bold"), text="8th Axis Calibration")
-axis8Lab.grid(row=7, column=0, columnspan=2, sticky="w", padx=5, pady=(5, 10))
+axis8Lab.grid(row=7, column=0, columnspan=2, sticky="w", padx=5, pady=(2, 4))
 
 axis8lengthLab = Label(externalAxesFrame, text="8th Axis Length:")
 axis8lengthLab.grid(row=8, column=0, sticky="e", padx=5, pady=2)
@@ -17910,18 +18159,19 @@ axis8stepsLab.grid(row=10, column=0, sticky="e", padx=5, pady=2)
 axis8stepsEntryField = Entry(externalAxesFrame, width=5, justify="center")
 axis8stepsEntryField.grid(row=10, column=1, sticky="w", padx=5, pady=2)
 
-J8zerobut = Button(externalAxesFrame, text="Set Axis 8 Calibration to Zero", width=28, command=zeroAxis8)
-J8zerobut.grid(row=11, column=0, columnspan=2, sticky="ew", padx=5, pady=2)
+# the two buttons side by side keep the tab short enough not to scroll
+J8zerobut = Button(externalAxesFrame, text="Set Cal to Zero", command=zeroAxis8)
+J8zerobut.grid(row=11, column=0, sticky="ew", padx=(5, 2), pady=2)
 
-J8calbut = Button(externalAxesFrame, text="Autocalibrate Axis 8", width=28, command=calRobotJ8)
-J8calbut.grid(row=12, column=0, columnspan=2, sticky="ew", padx=5, pady=2)
+J8calbut = Button(externalAxesFrame, text="Autocalibrate", command=calRobotJ8)
+J8calbut.grid(row=11, column=1, sticky="ew", padx=(2, 5), pady=2)
 
 axis8pinsetLab = Label(externalAxesFrame, font=ui.F(8), text="StepPin = 32 / DirPin = 33 / CalPin = 37")
-axis8pinsetLab.grid(row=13, column=0, columnspan=2, sticky="w", padx=5, pady=(2, 15))
+axis8pinsetLab.grid(row=13, column=0, columnspan=2, sticky="w", padx=5, pady=(2, 8))
 
 # --- 9th Axis Calibration ---
 axis9Lab = Label(externalAxesFrame, font=ui.F(10, "bold"), text="9th Axis Calibration")
-axis9Lab.grid(row=14, column=0, columnspan=2, sticky="w", padx=5, pady=(5, 10))
+axis9Lab.grid(row=14, column=0, columnspan=2, sticky="w", padx=5, pady=(2, 4))
 
 axis9lengthLab = Label(externalAxesFrame, text="9th Axis Length:")
 axis9lengthLab.grid(row=15, column=0, sticky="e", padx=5, pady=2)
@@ -17938,11 +18188,12 @@ axis9stepsLab.grid(row=17, column=0, sticky="e", padx=5, pady=2)
 axis9stepsEntryField = Entry(externalAxesFrame, width=5, justify="center")
 axis9stepsEntryField.grid(row=17, column=1, sticky="w", padx=5, pady=2)
 
-J9zerobut = Button(externalAxesFrame, text="Set Axis 9 Calibration to Zero", width=28, command=zeroAxis9)
-J9zerobut.grid(row=18, column=0, columnspan=2, sticky="ew", padx=5, pady=2)
+# the two buttons side by side keep the tab short enough not to scroll
+J9zerobut = Button(externalAxesFrame, text="Set Cal to Zero", command=zeroAxis9)
+J9zerobut.grid(row=18, column=0, sticky="ew", padx=(5, 2), pady=2)
 
-J9calbut = Button(externalAxesFrame, text="Autocalibrate Axis 9", width=28, command=calRobotJ9)
-J9calbut.grid(row=19, column=0, columnspan=2, sticky="ew", padx=5, pady=2)
+J9calbut = Button(externalAxesFrame, text="Autocalibrate", command=calRobotJ9)
+J9calbut.grid(row=18, column=1, sticky="ew", padx=(2, 5), pady=2)
 
 axis9pinsetLab = Label(externalAxesFrame, font=ui.F(8), text="StepPin = 34 / DirPin = 35 / CalPin = 38")
 axis9pinsetLab.grid(row=20, column=0, columnspan=2, sticky="w", padx=5, pady=(2, 5))
@@ -19997,6 +20248,5985 @@ ARE COUNTERFEIT & ILLEGAL\n\
 \n\
 AR3 and AR4 are registered trademarks of Annin Robotics\n\
 Copyright © 2022 by Annin Robotics. All Rights Reserved"
+
+
+#################################################################################
+### AI ASSIST TAB - "pick up the red pen" ######################################
+#################################################################################
+# The agent lives in ar4_ai.py (planning with function calling, object pointing, voice
+# transcription and a memory of past attempts) on Google Gemini Robotics-ER, OpenAI
+# ChatGPT or xAI Grok - one API key per provider, switchable in the tab.
+# This section is the bridge to the robot plus the tab itself:
+#
+#   camera modes   virtual  - picture rendered from the virtual robot's camera (no
+#                             hardware: proof of concept with test objects)
+#                  mounted  - real camera on the robot (eye-in-hand)
+#                  fixed    - real camera fixed above the table (Vision tab calibration)
+#   geometry       virtual/mounted: pixel -> ray from the camera pose at capture time
+#                  (TCP pose x camera mount offset) -> intersection with the table plane
+#   motion         Move J / Move L through the normal paths; the virtual robot always
+#                  follows, the real robot only when one is connected
+
+from vtkmodules.util.numpy_support import vtk_to_numpy as _ai_vtk_to_numpy
+import queue as _queue
+import random as _random
+
+AI_SETTING_KEYS = {        # CAL key -> default (all persisted in ARconfig.json)
+    'AIprovider': 'gemini', 'AIgeminiKey': '', 'AImodel': ar4_ai.DEFAULT_MODEL,
+    'AIopenaiKey': '', 'AIopenaiModel': ar4_ai.PROVIDERS['openai']['default'],
+    'AIxaiKey': '', 'AIxaiModel': ar4_ai.PROVIDERS['xai']['default'], 'AIcamMode': 'virtual',
+    'AIanthropicKey': '', 'AIanthropicModel': ar4_ai.PROVIDERS['anthropic']['default'],
+    'AIlocalUrl': '', 'AIlocalModel': ar4_ai.PROVIDERS['local']['default'],   # url '' = default
+    'AItrainedFile': '', 'AItrainedModel': '',     # Trained Model: the policy file from grip training
+    'AIskills': '',          # trained grips an AI (ChatGPT, ...) may use: policy file names, ';'-separated
+    'AIdemoDropH': '250',    # Trained Model "drop it from high up": mm above the table (over the look pose X/Y)
+    'AIrepeatPause': '3', 'AIrepeatFails': '3',   # Repeat until stopped: pause (s), stop after this many failures in a row
+    'AIlocator': 'auto',     # object finder: 'auto' = Gemini Robotics-ER when a Google key is saved, 'same'
+    'AIcamDevice': '', 'AIcamFov': '88',
+    'AIcamOffX': '-60', 'AIcamOffY': '0', 'AIcamOffZ': '-50',
+    'AIcamRotZ': '-90', 'AIcamRotY': '0', 'AIcamRotX': '0', 'AIcamK1': '0',
+    'AItableZ': '0', 'AIgraspH': '15', 'AIhoverH': '120', 'AIplaceH': '15', 'AIdropH': '100',
+    'AIlookX': '300', 'AIlookY': '0', 'AIlookH': '300', 'AIgripYawOff': '0',
+    'AIorientRz': '', 'AIorientRy': '', 'AIorientRx': '', 'AIspeak': 0,
+    'AIcamOnJ5': 1, 'AIcamJ6Ref': '',     # camera on J5 (does not turn with J6); see _ai_cam_base_world
+    'AImicDevice': '', 'AIvoiceConfirm': 1,
+    'AIwakeWord': 'hey jarvis', 'AIwakeSens': '0.5',     # live mode (always starts switched off)
+    'AIwakePause': '1.5',                                # pause (s) that ends a spoken command
+    'AIvoice': '', 'AIvoiceRate': '0',                   # spoken replies: Windows voice ('' = default), -10..10
+    'AItraceKeep': 1,                                    # save every command's AI trace (ai_traces/)
+    'AIspeed': 'Balanced', 'AIpark': 1, 'AImoveSpeed': '25', 'AIparkSpeed': '50',
+    # gripper the AI operates (see ai_gripper): type, its I/O, and the wait after open/close
+    'AIgripType': 'servo', 'AIgripServo': '0', 'AIgripOpenPos': '45', 'AIgripClosePos': '0',
+    'AIgripPin': '8', 'AIgripCloseState': '1',
+    'AIgripSlave': '1', 'AIgripAddr': '0', 'AIgripOpenVal': '0', 'AIgripCloseVal': '1',
+    'AIgripWait': '1.0',
+}
+# Restored by "Reset to defaults": camera geometry, workspace and gripper. Keys, models,
+# devices and the camera mode are left alone.
+AI_RESET_KEYS = ('AIcamFov', 'AIcamOffX', 'AIcamOffY', 'AIcamOffZ', 'AIcamRotZ', 'AIcamRotY',
+                 'AIcamRotX', 'AIcamK1', 'AItableZ', 'AIgraspH', 'AIhoverH', 'AIplaceH', 'AIdropH',
+                 'AIlookX', 'AIlookY',
+                 'AIlookH', 'AIgripYawOff')
+for _k, _v in AI_SETTING_KEYS.items():
+  CAL.setdefault(_k, _v)
+if not str(CAL.get('AImodel', '')).startswith('gemini'):
+  CAL['AImodel'] = ar4_ai.DEFAULT_MODEL
+if str(CAL.get('AImodel')) == 'gemini-2.5-flash':      # earlier default -> robotics model
+  CAL['AImodel'] = ar4_ai.DEFAULT_MODEL
+if CAL.get('AIprovider') not in ar4_ai.PROVIDERS:
+  CAL['AIprovider'] = 'gemini'
+AI_KEY_SLOTS = {'gemini': 'AIgeminiKey', 'openai': 'AIopenaiKey', 'xai': 'AIxaiKey',
+                'anthropic': 'AIanthropicKey', 'local': 'AIlocalUrl',    # local: server address
+                'trained': 'AItrainedFile'}                              # trained: the model file
+AI_MODEL_SLOTS = {'gemini': 'AImodel', 'openai': 'AIopenaiModel', 'xai': 'AIxaiModel',
+                  'anthropic': 'AIanthropicModel', 'local': 'AIlocalModel', 'trained': 'AItrainedModel'}
+AI_LOCATORS = {"Gemini Robotics-ER (when a Google key is saved)": 'auto',
+               "The same model (fully local / one provider)": 'same'}
+AI_PROVIDER_LABELS = {v['label']: k for k, v in ar4_ai.PROVIDERS.items()}
+
+AI_CAM_MODES = {"Virtual robot camera (no hardware)": 'virtual',
+                "Camera on the robot": 'mounted',
+                "Fixed camera (Vision tab calibration)": 'fixed'}
+# Gripper pointing straight down, yaw 0. Tool X = world -X (not +X): that keeps J6 near 0 deg;
+# the +X variant puts J6 exactly on its 180 deg limit, where step rounding faults the move.
+AI_TOOL_DOWN = np.diag([-1.0, 1.0, -1.0])
+RUN['ai_capture'] = None                       # geometry of the last photo
+RUN['ai_preview_img'] = None                   # BGR image shown in the tab
+AI_TEST_OBJECTS = []                           # virtual test objects (see below)
+
+
+def _ai_f(key, default=0.0):
+  try:
+    return float(str(CAL.get(key, '')).strip())
+  except (TypeError, ValueError):
+    return default
+
+
+def _ai_mode():
+  m = str(CAL.get('AIcamMode', 'virtual'))
+  return m if m in ('virtual', 'mounted', 'fixed') else 'virtual'
+
+
+def _ai_heights():
+  t = _ai_f('AItableZ', 0.0)
+  return {'table_z': t, 'pick_z': t + _ai_f('AIgraspH', 15.0), 'hover_z': t + _ai_f('AIhoverH', 120.0),
+          'place_z': t + _ai_f('AIplaceH', _ai_f('AIgraspH', 15.0)),
+          'drop_z': t + _ai_f('AIdropH', 100.0),
+          'look_z': t + _ai_f('AIlookH', 300.0), 'floor_z': t + 3.0}
+
+
+def _ai_real_robot():
+  r = RUN.get('robot')
+  return bool(not RUN['offlineMode'] and r is not None and r.is_connected())
+
+
+def _ai_on_tk(fn, timeout=30.0):
+  """Run fn on the Tk/VTK thread and return its result (VTK must not be touched elsewhere)."""
+  if threading.current_thread() is threading.main_thread():
+    return fn()
+  box, done = {}, threading.Event()
+
+  def run():
+    try:
+      box['v'] = fn()
+    except Exception as e:
+      box['e'] = e
+    finally:
+      done.set()
+
+  root.after(0, run)
+  if not done.wait(timeout):
+    raise RuntimeError("The interface did not respond in time")
+  if 'e' in box:
+    raise box['e']
+  return box.get('v')
+
+
+def _ai_pick_R(yaw_deg=0.0):
+  """Gripper orientation: stored pick orientation (default straight down), turned about Z."""
+  vals = [_ai_f('AIorientRz', None), _ai_f('AIorientRy', None), _ai_f('AIorientRx', None)]
+  R0 = ar4_to_R(*vals) if all(v is not None for v in vals) else AI_TOOL_DOWN
+  return _rot_axis([0, 0, 1], math.radians(float(yaw_deg or 0.0))) @ R0
+
+
+def _ai_cam_j6_ref():
+  """J6 angle the J5-mounted camera's settings refer to. First use: J6 at the look pose,
+  where the calibration photos were taken, so an existing calibration stays valid."""
+  v = _ai_f('AIcamJ6Ref', None)
+  if v is not None:
+    return v
+  v = float(RUN['VR_angles'][5])
+  try:
+    hz = _ai_heights()
+    pose = [_ai_f('AIlookX', 300.0), _ai_f('AIlookY', 0.0), hz['look_z']] + \
+        list(R_to_ar4(_ai_pick_R(0.0), ref=np.array(_tcp_pose_deg(RUN['VR_angles'])[3:])))
+    sol = kinematics.SolveInverseKinematics(pose, RUN['VR_angles'])
+    if sol is not None and len(sol):
+      v = float(np.asarray(sol, float).flatten()[5])
+  except Exception as e:
+    logger.debug(f"camera J6 reference from the look pose failed: {e}")
+  CAL['AIcamJ6Ref'] = f"{v:.3f}"
+  save_calibration(CAL)
+  return v
+
+
+def _ai_cam_base_world():
+  """World pose of the part the camera is fixed to. On the tool: the TCP. On J5 (the camera
+  does not turn when J6 turns): the TCP as it would be with J6 at a fixed reference angle -
+  that is rigidly attached to J5, so the mount offset/rotation stay constant."""
+  if not int(CAL.get('AIcamOnJ5', 1) or 0):
+    return _robot_tcp_world()
+  ang = [float(a) for a in RUN['VR_angles']]
+  ang[5] = _ai_cam_j6_ref()
+  fk = kinematics.forward_kinematics(ang)
+  return _H(ar4_to_R(*[math.degrees(v) for v in fk[3:6]]), np.array(fk[:3], float))
+
+
+def _ai_cam_mount():
+  """Camera pose in the TCP frame. Camera axes follow OpenCV: z = optical axis,
+  x = image right, y = image down. Zero offset/rotation = looking along the tool."""
+  R = euler_zyx_to_R(_ai_f('AIcamRotZ'), _ai_f('AIcamRotY'), _ai_f('AIcamRotX'))
+  return _H(R, np.array([_ai_f('AIcamOffX'), _ai_f('AIcamOffY'), _ai_f('AIcamOffZ')]))
+
+
+# ---- capture -----------------------------------------------------------------------------
+def _ai_render_virtual(cam_W, hfov_deg):
+  """Render the virtual scene from a camera pose (Tk thread). Returns (BGR image, vfov deg)."""
+  if not RUN.get('vtk_running') or RUN.get('render_window') is None:
+    launch_vtk_nonblocking(tab1)
+  rw, ren = RUN['render_window'], RUN['renderer']
+  cam = ren.GetActiveCamera()
+  saved = (cam.GetPosition(), cam.GetFocalPoint(), cam.GetViewUp(), cam.GetViewAngle())
+  overlay = RUN.get('node_renderer')
+  w, h = rw.GetSize()
+  vfov = math.degrees(2.0 * math.atan(math.tan(math.radians(hfov_deg) / 2.0) * h / max(w, 1)))
+  c = cam_W[:3, 3]
+  try:
+    if overlay is not None:
+      overlay.DrawOff()                       # no node panel / triad / TCP marker in the photo
+    cam.SetPosition(*c)
+    cam.SetFocalPoint(*(c + cam_W[:3, 2] * 200.0))
+    cam.SetViewUp(*(-cam_W[:3, 1]))
+    cam.SetViewAngle(vfov)
+    ren.ResetCameraClippingRange()
+    rw.Render()
+    w2i = vtk.vtkWindowToImageFilter()
+    w2i.SetInput(rw)
+    w2i.SetInputBufferTypeToRGB()
+    w2i.ReadFrontBufferOff()
+    w2i.Update()
+    img = w2i.GetOutput()
+    dx, dy, _ = img.GetDimensions()
+    arr = _ai_vtk_to_numpy(img.GetPointData().GetScalars()).reshape(dy, dx, -1)[::-1, :, :3]
+    bgr = np.ascontiguousarray(arr[:, :, ::-1])
+  finally:
+    cam.SetPosition(*saved[0])
+    cam.SetFocalPoint(*saved[1])
+    cam.SetViewUp(*saved[2])
+    cam.SetViewAngle(saved[3])
+    if overlay is not None:
+      overlay.DrawOn()
+    ren.ResetCameraClippingRange()
+    rw.Render()
+  return bgr, vfov
+
+
+# None: keep the camera's own default mode. Asking for 1280x960 made the Arducam 12MP
+# (IMX477) deliver a centre CROP of its sensor (same 4:3 shape, ~1.6x zoomed in), which
+# the camera calibration does not match - every pick then landed far from the part.
+AI_PHOTO_SIZE = None
+
+
+AI_CAM_IDLE_S = 120.0                         # close the camera after this long unused
+_ai_cam_lock = threading.Lock()
+RUN['ai_cam'] = None                          # _AICamReader kept open between photos
+
+
+def _ai_open_real_camera(src, label):
+  cap = open_camera(src)
+  if not cap.isOpened():
+    cap.release()
+    raise RuntimeError(f"Could not open camera {label or 'from the Vision tab'}")
+  # OpenCV opens cameras at 640x480; small parts are then only a few pixels wide. Ask for
+  # 1280x960 (same 4:3 shape, so the camera calibration still fits); MJPG keeps it fast
+  # over USB. A camera without that mode may answer with another shape (e.g. 1280x720, a
+  # cropped sensor): that would no longer match the calibration, so go back to its default.
+  try:
+    if AI_PHOTO_SIZE:                         # None: the camera's default mode
+      w0, h0 = cap.get(cv2.CAP_PROP_FRAME_WIDTH), cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
+      cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
+      cap.set(cv2.CAP_PROP_FRAME_WIDTH, AI_PHOTO_SIZE[0])
+      cap.set(cv2.CAP_PROP_FRAME_HEIGHT, AI_PHOTO_SIZE[1])
+      w1, h1 = cap.get(cv2.CAP_PROP_FRAME_WIDTH), cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
+      if w0 and h0 and h1 and abs(w1 / h1 - w0 / h0) > 0.01:
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, w0)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h0)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+  except Exception:
+    pass
+  for _ in range(5):
+    cap.read()                                # let auto-exposure settle (first open only)
+  return cap
+
+
+AI_CAM_NEW_FRAMES = 3          # a photo = at least this many frames read after the request
+AI_CAM_SETTLE_S = 0.15         # ... and taken this long after it (arm vibration after a move)
+
+
+class _AICamReader:
+  """Keeps the AI camera open and reads it continuously on its own thread. A camera driver
+  queues frames nobody reads (several on Windows, whatever BUFFERSIZE says), so a photo
+  grabbed after a move could be the view from BEFORE the move. Reading all the time keeps
+  the queue empty; a photo then waits for frames that arrived after it was asked for."""
+
+  def __init__(self, src, label):
+    self.src = src
+    self.cap = _ai_open_real_camera(src, label)
+    self.cond = threading.Condition()
+    self.frame, self.t, self.n = None, 0.0, 0
+    self.alive, self.err = True, None
+    self.used = time.monotonic()
+    threading.Thread(target=self._run, daemon=True, name="ai-camera").start()
+
+  def _run(self):
+    fails = 0
+    while self.alive:
+      ok, fr = self.cap.read()
+      with self.cond:
+        if ok and fr is not None:
+          self.frame, self.t, fails = fr, time.monotonic(), 0
+          self.n += 1
+        else:
+          fails += 1
+        self.cond.notify_all()
+      if not ok:
+        if fails > 20:
+          self.err = "the camera stopped sending images (unplugged?)"
+          break
+        time.sleep(0.05)
+    self.alive = False
+    try:
+      self.cap.release()
+    except Exception:
+      pass
+    with self.cond:
+      self.cond.notify_all()
+
+  def fresh(self, timeout=4.0):
+    """A frame captured after this call (None if the camera fails)."""
+    with self.cond:
+      t0, n0 = time.monotonic(), self.n
+      end = t0 + timeout
+      while self.alive and not (self.n >= n0 + AI_CAM_NEW_FRAMES and self.t >= t0 + AI_CAM_SETTLE_S):
+        left = end - time.monotonic()
+        if left <= 0:
+          self.err = self.err or "the camera sent no new image in time"
+          return None
+        self.cond.wait(left)
+      return self.frame.copy() if self.alive and self.frame is not None else None
+
+  def stop(self):
+    self.alive = False                         # the reader thread releases the camera
+
+
+def _ai_close_idle_camera():
+  """Background: release the kept-open camera once it has been idle for a while."""
+  while True:
+    time.sleep(15)
+    with _ai_cam_lock:
+      c = RUN.get('ai_cam')
+      if c is not None and time.monotonic() - c.used > AI_CAM_IDLE_S:
+        c.stop()
+        RUN['ai_cam'] = None
+
+
+threading.Thread(target=_ai_close_idle_camera, daemon=True).start()
+
+
+def _ai_grab_real_frame():
+  label = str(CAL.get('AIcamDevice', '')).strip()
+  src = CAMERA_LABEL_TO_ID.get(label, label) if label else selected_camera_source()
+  if isinstance(src, str) and src.isdigit():
+    src = int(src)
+  if not label and RUN.get('cam_on') and RUN.get('cap'):
+    ok, frame = RUN['cap'].read()            # Vision tab preview is running on that camera
+    if ok and frame is not None:
+      return frame
+  # The camera stays open between photos (opening one takes a second or two), read all the
+  # time by _AICamReader so the photo is from now, not from before the last move.
+  for attempt in range(2):                   # unplugged / stale handle: reopen once
+    with _ai_cam_lock:
+      c = RUN.get('ai_cam')
+      if c is not None and (c.src != src or not c.alive):
+        c.stop()
+        c = RUN['ai_cam'] = None
+      if c is None:
+        c = RUN['ai_cam'] = _AICamReader(src, label)
+      c.used = time.monotonic()
+    frame = c.fresh()
+    if frame is not None:
+      return frame
+    err = c.err
+    c.stop()
+  raise RuntimeError(f"The camera returned no image ({err})")
+
+
+def ai_capture_image():
+  """Photo for the agent + the geometry needed to turn its points into robot X/Y."""
+  mode = _ai_mode()
+  tcp_W = _ai_cam_base_world()                  # what the camera is bolted to (see there)
+  cam_W = tcp_W @ _ai_cam_mount()
+  if mode == 'virtual':
+    frame, vfov = _ai_on_tk(lambda: _ai_render_virtual(cam_W, _ai_f('AIcamFov', 60.0)))
+    h, w = frame.shape[:2]
+    f = (h / 2.0) / math.tan(math.radians(vfov) / 2.0)
+  else:
+    frame = _ai_grab_real_frame()
+    h, w = frame.shape[:2]
+    f = (w / 2.0) / math.tan(math.radians(_ai_f('AIcamFov', 60.0)) / 2.0)
+  scale = min(1.0, 1280.0 / max(w, h))
+  if scale < 1.0:
+    frame = cv2.resize(frame, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+  station = RUN.get('ai_view') if mode != 'fixed' else None
+  unrot = None
+  if station:
+    # A camera on J5 looking sideways at a rack sees it tilted or upside down. Turn the photo
+    # so real "up" is at the top: the vision model finds things far better upright. Points
+    # are mapped back to the camera's own pixels (unrot) before any geometry.
+    frame, unrot = _ai_upright(frame, cam_W)
+  RUN['ai_capture'] = {'mode': mode, 'w': w, 'h': h, 'f': f, 'cam_W': cam_W, 'tcp_W': tcp_W,
+                       'scale': scale, 'k1': 0.0 if mode == 'virtual' else _ai_f('AIcamK1', 0.0),
+                       'station': station, 'unrot': unrot,
+                       'shown_w': frame.shape[1], 'shown_h': frame.shape[0]}
+  RUN['ai_preview_img'] = frame.copy()
+  RUN['ai_capture_bgr'] = frame                  # clean copy (the preview gets markers drawn on it)
+  root.after(0, _ai_show_preview)
+  ok, buf = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+  if not ok:
+    raise RuntimeError("Could not encode the camera image")
+  return bytes(buf), frame.shape[1], frame.shape[0]
+
+
+def _ai_upright(frame, cam_W, min_deg=3.0):
+  """Rotate a photo so world up (+Z) points to the top of the image. Returns (image, 2x3
+  affine mapping shown pixels back to the original frame's pixels, or None if unrotated)."""
+  up = cam_W[:3, :3].T @ np.array([0.0, 0.0, 1.0])   # world up in camera axes (x right, y down)
+  if math.hypot(up[0], up[1]) < 0.3:
+    return frame, None                                 # looking almost straight up/down
+  theta = math.atan2(up[1], up[0])
+  phi = -math.pi / 2.0 - theta                         # turn that takes "up" to image -y
+  if abs(math.degrees(math.atan2(math.sin(phi), math.cos(phi)))) < min_deg:
+    return frame, None
+  h, w = frame.shape[:2]
+  c, s = math.cos(phi), math.sin(phi)
+  Rm = np.array([[c, -s], [s, c]])
+  corners = np.array([[0, 0], [w, 0], [0, h], [w, h]], float) @ Rm.T
+  lo, hi = corners.min(axis=0), corners.max(axis=0)
+  M = np.hstack([Rm, (-lo).reshape(2, 1)])
+  nw, nh = int(math.ceil(hi[0] - lo[0])), int(math.ceil(hi[1] - lo[1]))
+  out = cv2.warpAffine(frame, M, (nw, nh), flags=cv2.INTER_LINEAR,
+                       borderMode=cv2.BORDER_CONSTANT, borderValue=(128, 128, 128))
+  return out, cv2.invertAffineTransform(M)
+
+
+def _ai_cap_pixel(cap, yn, xn):
+  """Image point [y, x] (0-1000 of the photo the AI saw) -> pixel (u, v) of the camera's
+  native frame (undoing the upright turn of station photos and the downscale)."""
+  M = cap.get('unrot')
+  if M is None:
+    return float(xn) / 1000.0 * cap['w'], float(yn) / 1000.0 * cap['h']
+  px, py = float(xn) / 1000.0 * cap['shown_w'], float(yn) / 1000.0 * cap['shown_h']
+  sx = M[0, 0] * px + M[0, 1] * py + M[0, 2]
+  sy = M[1, 0] * px + M[1, 1] * py + M[1, 2]
+  return sx / cap['scale'], sy / cap['scale']
+
+
+def ai_point_to_robot(yn, xn):
+  """Image point [y, x] (0-1000 normalized, last capture) -> robot X/Y on the table."""
+  cap = RUN.get('ai_capture')
+  if not cap:
+    raise RuntimeError("No photo yet")
+  u, v = _ai_cap_pixel(cap, yn, xn)              # native pixels of the original frame
+  if cap['mode'] == 'fixed':
+    for k in ('VisOrigXpix', 'VisOrigXmm', 'VisOrigYpix', 'VisOrigYmm',
+              'VisEndXpix', 'VisEndXmm', 'VisEndYpix', 'VisEndYmm'):
+      try:
+        float(CAL[k])
+      except (TypeError, ValueError, KeyError):
+        raise RuntimeError("Fixed camera needs the Vision tab calibration (two reference points)")
+    xr = float(CAL['VisEndXpix']) - float(CAL['VisOrigXpix'])
+    yr = float(CAL['VisEndYpix']) - float(CAL['VisOrigYpix'])
+    if xr == 0 or yr == 0:
+      raise RuntimeError("Vision tab calibration is degenerate")
+    X = float(CAL['VisOrigXmm']) + (float(CAL['VisEndXmm']) - float(CAL['VisOrigXmm'])) * ((u - float(CAL['VisOrigXpix'])) / xr)
+    Y = float(CAL['VisOrigYmm']) + (float(CAL['VisEndYmm']) - float(CAL['VisOrigYmm'])) * ((v - float(CAL['VisOrigYpix'])) / yr)
+    return X, Y
+  try:
+    return ar4_camcal.pixel_to_table(u, v, cap['w'], cap['h'], cap['f'], cap.get('k1', 0.0),
+                                     cap['cam_W'], _ai_heights()['table_z'])
+  except ValueError as e:
+    raise RuntimeError(str(e))
+
+
+def ai_explain_point(yn, xn):
+  """ai_point_to_robot, written out step by step (for the AI trace). Same maths as
+  ar4_camcal.pixel_to_table."""
+  cap = RUN.get('ai_capture')
+  if not cap:
+    return ''
+  u, v = _ai_cap_pixel(cap, yn, xn)
+  head = (f"1. Image point [y, x] = [{yn:.0f}, {xn:.0f}] (0-1000 across the photo)\n"
+          f"   -> pixel (u, v) = ({u:.0f}, {v:.0f}) of the camera's {cap['w']}x{cap['h']} picture")
+  if cap['mode'] == 'fixed':
+    X, Y = ai_point_to_robot(yn, xn)
+    return (head + f"\n2. Fixed camera: scaled straight to the table with the Vision tab's two "
+                   f"reference points -> X {X:.1f}, Y {Y:.1f} mm")
+  w, h, f, k1 = cap['w'], cap['h'], cap['f'], cap.get('k1', 0.0)
+  xr, yr = (u - w / 2.0) / f, (v - h / 2.0) / f
+  x, y = ar4_camcal.undistort(xr, yr, k1)
+  R, o = cap['cam_W'][:3, :3], cap['cam_W'][:3, 3]
+  d = R @ np.array([x, y, 1.0])
+  tz = _ai_heights()['table_z']
+  if abs(d[2]) < 1e-9:
+    return head + "\n2. The ray runs parallel to the table: no answer."
+  t = (tz - o[2]) / d[2]
+  p = o + d * t
+  lens = (f"\n   lens correction (k1 = {k1:+.3f}) -> ({x:+.3f}, {y:+.3f}, 1)" if k1 else "")
+  return (head +
+          f"\n2. A ray from the camera through that pixel: measured from the image centre "
+          f"({w / 2:.0f}, {h / 2:.0f}) and divided by the focal length f = {f:.0f} px"
+          f"\n   -> direction in the camera's own axes = ({xr:+.3f}, {yr:+.3f}, 1){lens}"
+          f"\n3. Where the camera was when the photo was taken (robot pose x camera mount):"
+          f" X {o[0]:.1f}, Y {o[1]:.1f}, Z {o[2]:.1f}"
+          f"\n   the same ray in robot axes = ({d[0]:+.3f}, {d[1]:+.3f}, {d[2]:+.3f})"
+          f"\n4. Follow the ray down to the table (Z = {tz:.1f}):"
+          f" ({tz:.1f} - {o[2]:.1f}) / {d[2]:+.3f} = {t:.1f} ray lengths"
+          f"\n   -> X = {o[0]:.1f} + {t:.1f} x {d[0]:+.3f} = {p[0]:.1f},"
+          f"  Y = {o[1]:.1f} + {t:.1f} x {d[1]:+.3f} = {p[1]:.1f} mm")
+
+
+def ai_preview_jpeg():
+  """The photo as last drawn in the AI tab (boxes, lines, grip points), for the AI trace."""
+  img = RUN.get('ai_preview_img')
+  if img is None:
+    return None
+  ok, buf = cv2.imencode('.jpg', img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+  return bytes(buf) if ok else None
+
+
+# ---- motion ------------------------------------------------------------------------------
+# With a real robot connected, the real robot is the truth: each move is sent and its reply
+# awaited (start_send_serial_thread would silently drop a command while another is in
+# progress, and never tells the caller what the robot answered). The virtual robot animates
+# alongside and is then set to the joints the robot reports, so the AI's next photo and
+# move start from where the arm really is.
+def _ai_robot_joints(resp):
+  try:
+    data = json.loads(resp)
+  except (TypeError, ValueError):
+    return None, None
+  if not isinstance(data, dict) or data.get('msg') != 'robot_pos' or len(data.get('j', [])) < 6:
+    return None, data
+  return [float(v) for v in data['j'][:6]], data
+
+
+def _ai_real_command(cmd):
+  """Send one command to the real robot and wait for the reply (AI thread). Returns
+  (joints reported by the robot or None, error text or None)."""
+  if not serial_lock.acquire(timeout=60):
+    return None, "the robot is busy with another command"
+  try:
+    resp = str(RUN['robot'].command(cmd)).strip()
+    joints, data = _ai_robot_joints(resp)
+    err = None
+    if joints is None:
+      err = f"the robot did not make the move (reply: {resp[:80]})"
+      if is_error_response(resp) or resp.startswith('E'):
+        root.after(0, lambda r=resp: ErrorHandler(r))
+      # where is it now? ask, so the virtual robot can be put back in step with it
+      joints, _ = _ai_robot_joints(str(RUN['robot'].command('{"cmd":"get_position"}\n')).strip())
+    else:
+      flag = str(data.get('flag', ''))
+      if flag.startswith('E'):
+        err = f"the robot stopped with alarm {flag} (see the log)"
+      root.after(0, lambda r=resp: displayPosition(r))
+    return joints, err
+  except Exception as e:
+    return None, f"robot communication failed: {e}"
+  finally:
+    serial_lock.release()
+
+
+def _ai_sync_virtual(joints):
+  RUN['VR_angles'] = [float(v) for v in joints]
+  setStepMonitorsVR()
+
+
+def _ai_run_motion(real_cmd, virtual_fn):
+  """Real move (if connected) and virtual animation side by side. Returns an error string
+  or None. Afterwards the virtual robot matches the real one."""
+  box = {}
+  th = None
+  if _ai_real_robot():
+    th = threading.Thread(target=lambda: box.update(r=_ai_real_command(real_cmd)), daemon=True)
+    th.start()
+  virtual_fn()
+  wait_until_all_locks_free(min_hold_time=0.05, timeout=180)
+  if th is None:
+    return None
+  th.join(timeout=200)
+  joints, err = box.get('r', (None, "no reply from the robot"))
+  if joints is not None:
+    wait_until_all_locks_free(min_hold_time=0.05, timeout=30)   # virtual animation done
+    _ai_on_tk(lambda: _ai_sync_virtual(joints))
+  elif err is None:
+    err = "the robot's position is unknown"
+  return err
+
+
+def _ai_ik_untwisted(pose, cur):
+  """IK for a gripper-down table pose in the robot's normal wrist shape (J4 and J6 near 0).
+  Plain IK picks the solution nearest the current joints, so after the wrist has been
+  turned around (e.g. at a tool rack: J4 ~100, J6 ~-150) it keeps it turned around for the
+  table too - the gripper still points down, but the wrist sits near its limits and the
+  straight-line descent then runs out of reach. Both wrist branches are tried from an
+  untwisted seed and the least twisted solution wins."""
+  best = None
+  for j5 in (30.0, -30.0):
+    seed = [float(a) for a in cur[:6]]
+    seed[3], seed[4], seed[5] = 0.0, j5, 0.0
+    sol = kinematics.SolveInverseKinematics(pose, seed)
+    if sol is None or len(sol) == 0:
+      continue
+    sol = [float(v) for v in np.asarray(sol, float).flatten()[:6]]
+    cost = abs(sol[3]) + abs(sol[5])
+    if best is None or cost < best[0]:
+      best = (cost, sol)
+  return best[1] if best else None
+
+
+def ai_move_to(x, y, z, yaw, rz, ry, rx, linear, speed, seed=None):
+  """Move the TCP for the assistant and wait for completion. A non-linear move is sent as
+  joint angles chosen here (gripper-down moves: untwisted wrist; others: the solution
+  nearest `seed`, default the current joints), so the robot can't pick another wrist shape."""
+  RUN['ai_view'] = RUN['ai_at_handover'] = None   # no longer at a station photo / hand-over pose
+  cur = _tcp_pose_deg(RUN['VR_angles'])
+  table_move = rz is None or ry is None or rx is None
+  if rz is not None and ry is not None and rx is not None:
+    slots = [float(rz), float(ry), float(rx)]
+  else:
+    slots = list(R_to_ar4(_ai_pick_R(yaw or 0.0), ref=np.array(cur[3:])))
+  pose = [cur[0] if x is None else float(x), cur[1] if y is None else float(y),
+          cur[2] if z is None else float(z)] + slots
+  hz = _ai_heights()
+  if pose[2] < hz['floor_z']:
+    return {'ok': False, 'error': f"z {pose[2]:.1f} is below the table (floor {hz['floor_z']:.1f})"}
+  if linear and table_move:
+    # A straight-line move can't pass through the wrist singularity (J5 = 0) or turn the wrist
+    # around; the robot refuses it ("R", out of reach). Straight down at X ~300 crosses J5 = 0
+    # on the way to the table, for instance. Then go there as a joint move to the untwisted
+    # solution: same start and end, the path between just isn't a perfect line.
+    sol = _ai_ik_untwisted(pose, RUN['VR_angles'])
+    now = [float(a) for a in RUN['VR_angles']]
+    if sol is not None and (abs(sol[4]) < 3.0 or abs(now[4]) < 3.0 or (sol[4] > 0) != (now[4] > 0)
+                            or abs(sol[3] - now[3]) > 30.0 or abs(sol[5] - now[5]) > 30.0):
+      linear = False
+    elif sol is not None:
+      s2 = kinematics.SolveInverseKinematics(pose, RUN['VR_angles'])
+      if s2 is not None and len(s2):
+        sol = s2
+  elif linear:
+    sol = kinematics.SolveInverseKinematics(pose, RUN['VR_angles'])
+  elif table_move:
+    sol = _ai_ik_untwisted(pose, RUN['VR_angles'])
+  else:
+    sol = kinematics.SolveInverseKinematics(pose, seed if seed is not None else RUN['VR_angles'])
+  if sol is None or len(sol) == 0:
+    return {'ok': False, 'error': 'target pose is out of reach'}
+  # Speed: the AI's own setting (percent), or the speed the AI asked for - never the Main
+  # tab's speed box, which may be in seconds or mm/s and which the AI must not change.
+  # Acceleration / deceleration / ramp still come from the Main tab.
+  try:
+    spd = float(speed) if speed is not None else _ai_f('AImoveSpeed', 25.0)
+  except (TypeError, ValueError):
+    spd = _ai_f('AImoveSpeed', 25.0)
+  spd = max(1, min(100, int(round(spd))))
+  checkSpeedVals()
+  acc, dec, ramp = ACCspeedField.get(), DECspeedField.get(), ACCrampField.get()
+  loop = ''.join(str(CAL[f'J{i}OpenLoopVal'].get()) for i in range(1, 7))
+  p6 = ",".join(f"{v:.3f}" for v in pose)
+  ext = f"{CAL['J7PosCur']},{CAL['J8PosCur']},{CAL['J9PosCur']}"
+  move_j = ('{"cmd":"move_j","pose":[' + p6 + ',' + ext + '],"spd":' + str(spd) +
+            ',"spd_type":"percent","acc":' + str(acc) + ',"dec":' + str(dec) +
+            ',"ramp":' + str(ramp) + ',"w":"A","loop_mode":"' + loop + '"}\n')
+  if not linear:
+    # joint move to the joints chosen above (the wrist shape is decided here, not by the
+    # Teensy's own IK, which would keep whatever shape the arm is in now)
+    jres = ai_move_joints([float(v) for v in np.asarray(sol, float).flatten()[:6]], spd)
+    ach = _tcp_pose_deg(RUN['VR_angles'])
+    res = {'ok': bool(jres.get('ok')), 'achieved': {k: round(v, 1) for k, v in zip(('x', 'y', 'z'), ach[:3])}}
+    if not jres.get('ok'):
+      res['error'] = jres.get('error', 'the move failed')
+    elif max(abs(a - t) for a, t in zip(ach[:3], pose[:3])) >= 5.0:
+      res['ok'], res['error'] = False, 'the robot stopped away from the target (see the log)'
+    return res
+  wait_until_all_locks_free(min_hold_time=0.05, timeout=180)
+  real_cmd = move_j
+  if linear:
+    real_cmd = ('{"cmd":"move_l","pose":[' + p6 + '],"ext":[' + ext + '],"spd":' + str(spd) +
+                ',"spd_type":"percent","acc":' + str(acc) + ',"dec":' + str(dec) +
+                ',"ramp":' + str(ramp) + ',"rounding":0,"w":"A","loop_mode":"' + loop +
+                '","dis_wrist":"0"}\n')
+  robot_err = _ai_run_motion(real_cmd, lambda: mj_command(move_j))
+  ach = _tcp_pose_deg(RUN['VR_angles'])
+  err = max(abs(a - t) for a, t in zip(ach[:3], pose[:3]))
+  res = {'ok': robot_err is None and err < 5.0,
+         'achieved': {k: round(v, 1) for k, v in zip(('x', 'y', 'z'), ach[:3])}}
+  if robot_err:
+    res['error'] = robot_err
+  elif not res['ok']:
+    res['error'] = 'the robot stopped away from the target (limit, reach or alarm - see the log)'
+  return res
+
+
+AI_JOINT_SETTLE_DEG = 1.0
+
+
+def _ai_joint_limits():
+  """(min, max) degrees per joint J1-J6, from the robot's calibration."""
+  return [(-float(CAL[f'J{i}NegLim']), float(CAL[f'J{i}PosLim'])) for i in range(1, 7)]
+
+
+def ai_move_joints(joints, speed):
+  """Joint move (same command as a Move R program row). joints: 6 values, None = keep."""
+  RUN['ai_view'] = RUN['ai_at_handover'] = None
+  cur = [float(a) for a in RUN['VR_angles']]
+  target = [cur[i] if joints[i] is None else float(joints[i]) for i in range(6)]
+  bad = [f"J{i + 1} {t:.1f} (allowed {lo:.0f} to {hi:.0f})"
+         for i, (t, (lo, hi)) in enumerate(zip(target, _ai_joint_limits())) if not lo <= t <= hi]
+  if bad:
+    return {'ok': False, 'error': 'outside the joint limits: ' + ', '.join(bad)}
+  try:
+    spd = max(1, min(100, int(float(speed)))) if speed is not None else 25
+  except (TypeError, ValueError):
+    spd = 25
+  loop = ''.join(str(CAL[f'J{i}OpenLoopVal'].get()) for i in range(1, 7))
+  ext = f"{CAL['J7PosCur']},{CAL['J8PosCur']},{CAL['J9PosCur']}"
+  cmd = ('{"cmd":"move_joints","j":[' + ",".join(f"{v:.3f}" for v in target) + ',' + ext +
+         '],"spd":' + str(spd) + ',"spd_type":"percent","acc":' + str(ACCspeedField.get()) +
+         ',"dec":' + str(DECspeedField.get()) + ',"ramp":' + str(ACCrampField.get()) +
+         ',"wc":"' + str(RUN.get('WC') or 'F') + '","loop_mode":"' + loop + '"}\n')
+  wait_until_all_locks_free(min_hold_time=0.05, timeout=180)
+  robot_err = _ai_run_motion(cmd, lambda: rj_command(cmd))
+  ach = [float(a) for a in RUN['VR_angles']]
+  err = max(abs(a - t) for a, t in zip(ach, target))
+  res = {'ok': robot_err is None and err < AI_JOINT_SETTLE_DEG, 'joints_deg': [round(a, 1) for a in ach]}
+  if robot_err:
+    res['error'] = robot_err
+  elif not res['ok']:
+    res['error'] = 'the robot stopped away from the target (limit, alarm or stop - see the log)'
+  return res
+
+
+def _ai_prog_dir():
+  return pathlib.Path(DIR)
+
+
+def ai_list_programs():
+  """Robot programs (.ar4) in the app folder, with each one's first comment line."""
+  out = []
+  for p in sorted(_ai_prog_dir().glob('*'), key=lambda q: q.name.lower()):
+    if p.suffix.lower() != '.ar4' or not p.is_file():
+      continue
+    first = ''
+    try:
+      with open(p, encoding='utf-8', errors='replace') as f:
+        first = f.readline().strip().strip('#').strip()
+    except OSError:
+      pass
+    out.append({'name': p.stem, 'about': first[:80]})
+  return {'programs': out}
+
+
+def _ai_find_program(name):
+  want = pathlib.Path(str(name).strip()).name.lower()   # never leaves the app folder
+  if want.endswith('.ar4'):
+    want = want[:-4]
+  for p in _ai_prog_dir().glob('*'):
+    if p.suffix.lower() == '.ar4' and p.stem.lower() == want and p.is_file():
+      return p
+  return None
+
+
+def ai_run_program(name, timeout_s=None):
+  """Load a program into the Main tab, run it from the top like the Run button, wait."""
+  p = _ai_find_program(name)
+  if p is None:
+    names = ", ".join(x['name'] for x in ai_list_programs()['programs'])
+    return {'ok': False, 'error': f"no program named '{name}'. Programs: {names}"}
+  if getattr(tab1, 'runTrue', 0) == 1:
+    return {'ok': False, 'error': 'a program is already running on the Main tab'}
+  timeout = max(5.0, min(600.0, float(timeout_s or 120.0)))
+  prev = ProgEntryField.get().strip()
+
+  def load_and_start():
+    callProg(p.name)
+    tab1.progView.selection_clear(0, END)     # runProg then starts at row 1
+    runProg()
+
+  RUN['ai_prog_running'] = True
+  try:
+    wait_until_all_locks_free(min_hold_time=0.05, timeout=180)
+    _ai_on_tk(load_and_start)
+    t0 = time.time()
+    while getattr(tab1, 'runTrue', 0) != 1 and time.time() - t0 < 3.0:
+      time.sleep(0.05)                        # the program thread is starting
+    while getattr(tab1, 'runTrue', 0) == 1:
+      if AI_ASSISTANT.stop_requested:
+        _ai_on_tk(stopProg)
+        return {'ok': False, 'error': 'stopped by the user'}
+      if time.time() - t0 > timeout:
+        _ai_on_tk(stopProg)
+        return {'ok': False, 'error': f'still running after {timeout:.0f} s: stopped it '
+                                      '(it may loop forever; pass a longer timeout_s if needed)'}
+      time.sleep(0.1)
+    wait_until_all_locks_free(min_hold_time=0.05, timeout=180)
+  finally:
+    RUN['ai_prog_running'] = False
+    if prev and pathlib.Path(prev).name.lower() != p.name.lower() and (_ai_prog_dir() / prev).is_file():
+      try:
+        _ai_on_tk(lambda: callProg(prev))     # put the user's program back in the editor
+      except Exception as e:
+        logger.debug(f"AI could not restore program {prev}: {e}")
+  if RUN.get('estopActive'):
+    return {'ok': False, 'error': 'the E-stop was pressed'}
+  if RUN.get('posOutreach'):
+    return {'ok': False, 'error': 'a position in the program was out of reach'}
+  pose = _tcp_pose_deg(RUN['VR_angles'])
+  return {'ok': True, 'program': p.stem, 'seconds': round(time.time() - t0, 1),
+          'joints_deg': [round(float(a), 1) for a in RUN['VR_angles']],
+          'tcp': {k: round(v, 1) for k, v in zip(('x', 'y', 'z'), pose[:3])}}
+
+
+def ai_calibrate(joints=None):
+  """Limit-switch calibration, the same as the Calibration tab buttons. joints: list of
+  joint numbers (1-9); empty/None = Auto Calibrate (all joints enabled there)."""
+  if not _ai_real_robot():
+    return {'ok': False, 'error': 'calibration needs the real robot connected (not offline mode)'}
+  if getattr(tab1, 'runTrue', 0) == 1:
+    return {'ok': False, 'error': 'a program is running on the Main tab'}
+  try:
+    js = sorted({int(j) for j in (joints or [])})
+  except (TypeError, ValueError):
+    return {'ok': False, 'error': f'joints must be numbers 1-9, got {joints}'}
+  if any(not 1 <= j <= 9 for j in js):
+    return {'ok': False, 'error': 'joint numbers must be 1-9'}
+  jobs = [('all', calRobotAll)] if not js else [(f'J{j}', globals()[f'calRobotJ{j}']) for j in js]
+  results = []
+  wait_until_all_locks_free(min_hold_time=0.05, timeout=180)
+  for label, fn in jobs:
+    if AI_ASSISTANT.stop_requested:
+      results.append({'joint': label, 'ok': False, 'status': 'stopped by the user'})
+      break
+    try:
+      _ai_on_tk(fn, timeout=240.0)
+    except Exception as e:
+      results.append({'joint': label, 'ok': False, 'status': str(e)})
+      break
+    status = str(almStatusLab.cget('text'))
+    ok = 'success' in status.lower() and 'fail' not in status.lower()
+    results.append({'joint': label, 'ok': ok, 'status': status})
+    if not ok:
+      break
+  return {'ok': bool(results) and all(r['ok'] for r in results), 'results': results,
+          'joints_deg': [round(float(a), 1) for a in RUN['VR_angles']]}
+
+
+def _ai_run_sequence(steps):
+  """Run (label, fn) steps in order for pick/place. A move returns a dict with 'ok'; the
+  gripper returns a sentence. Stops at the first failure or when the user presses Stop."""
+  said = []
+  for label, fn in steps:
+    if AI_ASSISTANT.stop_requested:
+      return {'ok': False, 'error': f'stopped by the user before: {label}', 'result': '; '.join(said)}
+    res = fn()
+    if isinstance(res, dict):
+      if not res.get('ok', True):
+        return {'ok': False, 'error': f"{label}: {res.get('error', 'failed')}", 'result': '; '.join(said)}
+    elif res:
+      said.append(str(res))
+  return {'ok': True, 'result': '; '.join(said)}
+
+
+def _ai_current_yaw():
+  """Gripper yaw now, in the same terms as move_to's yaw_deg (0 = calculated straight down)."""
+  R = ar4_to_R(*_tcp_pose_deg(RUN['VR_angles'])[3:])
+  return math.degrees(math.atan2(-R[1, 0], -R[0, 0]))
+
+
+def ai_pick(x, y, yaw, tool=None, z=None):
+  """Whole pick in one tool call: above at travel height, open, down, close, lift.
+  tool: name of a listed tool being picked up (the tool list then says it is held).
+  z: grip height (TCP) instead of the pick height setting (a learned grip)."""
+  hz = _ai_heights()
+  grip_z = hz['pick_z'] if z is None else float(z)
+  mv = lambda z, lin: (lambda: ai_move_to(x, y, z, yaw, None, None, None, lin, None))
+  res = _ai_run_sequence([('move above it', mv(hz['hover_z'], False)),
+                          ('open the gripper', lambda: _ai_open_releasing()),
+                          ('lower to grip height', mv(grip_z, True)),
+                          ('close the gripper', lambda: ai_gripper('close')),
+                          ('lift', mv(hz['hover_z'], True))])
+  if res.get('ok'):
+    if not tool:
+      # not named: if exactly one listed tool is lying on the table, that's the one
+      loose = [t['name'] for t in AI_STATIONS.tools if t.get('where') in ('on the table', 'released (not in its slot)')]
+      tool = loose[0] if len(loose) == 1 else None
+    if tool and AI_STATIONS.tool(tool):
+      AI_STATIONS.set_holding(tool)
+      res['holding'] = AI_STATIONS.holding
+  return res
+
+
+def _ai_open_releasing(where='released (not in its slot)'):
+  """Open the gripper; a listed tool it was holding is recorded as `where`."""
+  said = ai_gripper('open')
+  if AI_STATIONS.holding:
+    AI_STATIONS.set_holding('', where)
+  return said
+
+
+def ai_place(x, y, into, yaw=None, height_mm=None):
+  """Whole place/drop in one tool call: above at travel height, down to the release height,
+  open, lift. A container ALWAYS uses drop_z (the Workspace setting); the table uses place_z
+  unless the user gave a height. (The model sometimes fills in optional values, so a height
+  it passes for a container is ignored.)"""
+  hz = _ai_heights()
+  if into == 'container':
+    release = hz['drop_z']
+  elif height_mm is not None:
+    release = hz['table_z'] + float(height_mm)
+  else:
+    release = hz['place_z']
+  release = max(release, hz['floor_z'])
+  travel = max(hz['hover_z'], release)
+  yaw = _ai_current_yaw() if yaw is None else float(yaw)     # keep the part's angle as held
+  mv = lambda z, lin: (lambda: ai_move_to(x, y, z, yaw, None, None, None, lin, None))
+  res = _ai_run_sequence([('move above the spot', mv(travel, False)),
+                          ('lower to the release height', mv(release, True)),
+                          ('open the gripper', lambda: _ai_open_releasing(
+                              'in a container' if into == 'container' else 'on the table')),
+                          ('lift', mv(travel, True))])
+  res['release_z'] = round(release, 1)
+  res['release_setting'] = 'drop height' if into == 'container' else (
+      'your height' if height_mm is not None else 'place height')
+  return res
+
+
+def ai_park():
+  """After a task: back to the look pose itself (where the camera takes its photos), so the
+  next command starts with the work area already in view."""
+  return ai_move_to(_ai_f('AIlookX', 300.0), _ai_f('AIlookY', 0.0), _ai_heights()['look_z'],
+                    0.0, None, None, None, False, _ai_f('AIparkSpeed', 50.0))
+
+
+AI_SEARCH_MAX_DEG = 30.0        # how far a search view may turn J1 from the look pose
+
+
+def ai_go_look(view_deg=0.0):
+  """Go to the look pose. view_deg turns J1 that many degrees from the look pose's own J1
+  (search views to either side), limited to +/- AI_SEARCH_MAX_DEG."""
+  hz = _ai_heights()
+  x, y, z = _ai_f('AIlookX', 300.0), _ai_f('AIlookY', 0.0), hz['look_z']
+  try:
+    view = float(view_deg or 0.0)
+  except (TypeError, ValueError):
+    view = 0.0
+  if abs(view) < 0.5:
+    return ai_move_to(x, y, z, 0.0, None, None, None, False, None)
+  view = max(-AI_SEARCH_MAX_DEG, min(AI_SEARCH_MAX_DEG, view))
+  # joints of the centre look pose (solved, not driven to), then J1 turned by `view`:
+  # one move, and the camera keeps the same height and tilt
+  cur = _tcp_pose_deg(RUN['VR_angles'])
+  pose = [x, y, z] + list(R_to_ar4(_ai_pick_R(0.0), ref=np.array(cur[3:])))
+  sol = kinematics.SolveInverseKinematics(pose, RUN['VR_angles'])
+  if sol is None or len(sol) == 0:
+    return {'ok': False, 'error': 'the look pose is out of reach'}
+  joints = [float(a) for a in np.asarray(sol, float).flatten()[:6]]
+  joints[0] += view
+  res = ai_move_joints(joints, None)
+  res['view_deg'] = view
+  return res
+
+
+# ---- tool stations ----------------------------------------------------------------------------
+# A station is a vertical tool rack square to the robot (facing +-X or +-Y). The user teaches
+# it once on the Stations page: the rack face (gripper touching it, pointing in - this also
+# gives the approach orientation) and a photo pose (joints) from which the camera sees the
+# whole rack. Photos taken there are read on the rack plane instead of the table, so
+# find_objects returns X/Y/Z of a hanging tool. How tools come off (approach distance, grip
+# distance from the face, removal moves, speed) are the station's rules, which the AI asks
+# the user for before its first fetch. Data lives in ai_stations.json (ar4_stations.py).
+AI_STATIONS = ar4_stations.StationStore()
+RUN['ai_view'] = None            # station whose photo pose the robot is at (None = elsewhere)
+RUN['ai_at_handover'] = None
+AI_ST_ROLL_MAX = 60.0            # max gripper turn from the taught orientation for a tilted tool
+AI_ST_ROLL_TRUST = 20.0          # a measured tilt beyond this on a rack is a bad reading
+
+
+def _ai_station(name):
+  s = AI_STATIONS.get(name or '')
+  if s is None:
+    raise RuntimeError(f"no station called '{name}' (stations: {', '.join(AI_STATIONS.names()) or 'none set up yet'})")
+  missing = AI_STATIONS.problems(s)
+  if missing:
+    raise RuntimeError(f"station '{s['name']}' is not set up yet: {', '.join(missing)} "
+                       "(AI Robot Control tab, Stations page)")
+  return s
+
+
+def _ai_st_frame(s):
+  """(into, out, right, up) unit vectors of a station, numpy."""
+  into = np.array(ar4_stations.vec_into(s['side']), float)
+  return into, -into, np.array(ar4_stations.vec_right(s['side']), float), np.array([0.0, 0.0, 1.0])
+
+
+def _ai_st_R(s, roll_deg=0.0):
+  """Gripper orientation at the rack: the taught one, turned about the approach axis so the
+  jaws line up with a tool hanging `roll_deg` off vertical (positive = top leans right)."""
+  into = _ai_st_frame(s)[0]
+  return _rot_axis(into, math.radians(float(roll_deg or 0.0))) @ ar4_to_R(*s['orient'])
+
+
+def _ai_st_grip_plane(s):
+  """(axis index, coordinate) of the plane the TCP grips in: the face, grip_out_mm out."""
+  axis, sign = ar4_stations.SIDES[s['side']]
+  return axis, float(s['face']) - sign * float(s['rules']['grip_out_mm'])
+
+
+def _ai_pixel_to_plane(yn, xn, axis, value):
+  """Image point [y, x] (0-1000, last photo) -> world point on the plane p[axis] = value."""
+  cap = RUN.get('ai_capture')
+  if not cap:
+    raise RuntimeError("No photo yet")
+  u, v = _ai_cap_pixel(cap, yn, xn)
+  x, y = ar4_camcal.undistort((u - cap['w'] / 2.0) / cap['f'], (v - cap['h'] / 2.0) / cap['f'],
+                              cap.get('k1', 0.0))
+  d = cap['cam_W'][:3, :3] @ np.array([x, y, 1.0])
+  o = cap['cam_W'][:3, 3]
+  if abs(d[axis]) < 1e-9 or (value - o[axis]) / d[axis] <= 0:
+    raise RuntimeError("That point is not on the rack (the camera is not looking at it)")
+  return o + d * ((value - o[axis]) / d[axis])
+
+
+def ai_photo_station():
+  return (RUN.get('ai_capture') or {}).get('station')
+
+
+def ai_station_point(name, point, ends=None):
+  """Bridge for find_objects on a station photo: rack-plane X/Y/Z, the gripper turn for the
+  tool (roll_deg) and which known slot it hangs in."""
+  s = _ai_station(name)
+  axis, plane = _ai_st_grip_plane(s)
+  P = _ai_pixel_to_plane(point[0], point[1], axis, plane)
+  res = {'x_mm': round(float(P[0]), 1), 'y_mm': round(float(P[1]), 1), 'z_mm': round(float(P[2]), 1),
+         'station': s['name'], 'roll_deg': 0.0}
+  if ends:
+    _, _, right, up = _ai_st_frame(s)
+    Pa = _ai_pixel_to_plane(ends[0][0], ends[0][1], axis, plane)
+    Pb = _ai_pixel_to_plane(ends[1][0], ends[1][1], axis, plane)
+    e = Pb - Pa
+    length = float(np.linalg.norm(e))
+    if length > 5.0:
+      res['roll_deg'] = round(ar4_ai._wrap90(math.degrees(math.atan2(float(e @ right), float(e @ up)))), 1)
+      res['length_mm'] = round(length, 1)
+  slot = AI_STATIONS.nearest_slot(s['name'], *P)
+  if slot is not None:
+    res['slot'] = slot
+    owner = next((t['name'] for t in AI_STATIONS.tools
+                  if str(t.get('slot')) == slot and ar4_stations._norm(t.get('station')) == ar4_stations._norm(s['name'])), None)
+    if owner:
+      res['slot_belongs_to'] = owner
+  return res
+
+
+def _ai_st_move(p, R, linear, speed):
+  slots = R_to_ar4(R, ref=np.array(_tcp_pose_deg(RUN['VR_angles'])[3:]))
+  return ai_move_to(float(p[0]), float(p[1]), float(p[2]), None,
+                    slots[0], slots[1], slots[2], linear, speed)
+
+
+def _ai_st_path(s, G):
+  """Grip point G, then each point of the removal moves."""
+  pts = [np.array(G, float)]
+  for d, mm in s['rules']['removal']:
+    pts.append(pts[-1] + np.array(ar4_stations.move_vector(s['side'], d), float) * float(mm))
+  return pts
+
+
+def ai_go_station(name):
+  try:
+    s = _ai_station(name)
+  except RuntimeError as e:
+    return {'ok': False, 'error': str(e)}
+  res = ai_move_joints(s['look_joints'], _ai_f('AImoveSpeed', 25.0))
+  if res.get('ok'):
+    RUN['ai_view'] = s['name']
+  res['station'] = s['name']
+  return res
+
+
+def ai_fetch_tool(station, x, y, z, roll_deg=0.0, tool=None):
+  """Take a tool off a rack per the station's rules: photo pose, open, in front of the tool,
+  straight in to the grip point, close, the removal moves, back to the photo pose."""
+  try:
+    s = _ai_station(station)
+  except RuntimeError as e:
+    return {'ok': False, 'error': str(e)}
+  r = s['rules']
+  if not r.get('confirmed'):
+    return {'ok': False, 'error': "the user has not said yet how tools come off this station: ask "
+                                  "them, save it with set_station_rules, then fetch"}
+  if AI_STATIONS.holding:
+    return {'ok': False, 'error': f"the record says the gripper holds the {AI_STATIONS.holding}: put it away "
+                                  "or down first - or, if the user says the gripper is empty, set_holding('') "
+                                  "and fetch again"}
+  t = AI_STATIONS.tool(tool) if tool else None
+  roll = float(roll_deg or 0.0)
+  if abs(roll) > AI_ST_ROLL_TRUST:
+    # tools on a rack hang (nearly) vertical: a big tilt is a bad measurement, not the tool
+    near = AI_STATIONS.nearest_slot(s['name'], float(x), float(y), float(z))
+    roll = float(s['slots'].get(near, {}).get('roll', 0.0)) if near else 0.0
+  roll = max(-AI_ST_ROLL_MAX, min(AI_ST_ROLL_MAX, roll))
+  # trim: + = counterclockwise as seen from the robot; a + roll turns clockwise (top to the right)
+  R = _ai_st_R(s, roll - float(r.get('roll_trim', 0.0)))
+  axis, plane = _ai_st_grip_plane(s)
+  G = np.array([float(x), float(y), float(z)])
+  G[axis] = plane                                  # grip exactly at the taught distance from the face
+  _, out, _, _ = _ai_st_frame(s)
+  A = G + out * float(r['standoff_mm'])
+  spd, travel = r['speed'], _ai_f('AImoveSpeed', 25.0)
+  pts = _ai_st_path(s, G)
+  steps = [('go to the station', lambda: ai_move_joints(s['look_joints'], travel)),
+           ('open the gripper', lambda: ai_gripper('open')),
+           ('move in front of the tool', lambda: _ai_st_move(A, R, False, None)),
+           ('move in to the tool', lambda: _ai_st_move(G, R, True, spd)),
+           ('close the gripper', lambda: ai_gripper('close'))]
+  for (d, mm), p in zip(r['removal'], pts[1:]):
+    steps.append((f'take it off ({d} {mm:g} mm)', lambda p=p: _ai_st_move(p, R, True, spd)))
+  steps.append(('back to the station photo pose', lambda: ai_move_joints(s['look_joints'], travel)))
+  res = _ai_run_sequence(steps)
+  if not res.get('ok'):
+    return res
+  from_slot = AI_STATIONS.nearest_slot(s['name'], *G)
+  res['from_slot'] = from_slot
+  if t is not None:
+    AI_STATIONS.set_holding(t['name'])
+    home = str(t.get('slot') or '')
+    # taken from its own (surveyed) slot: refine that slot's position with this real grip.
+    # New slot positions are only ever learned by survey_rack (counting the whole rack): a
+    # single grab can't tell which position it was.
+    if (home and from_slot == home and s['slots'].get(home)
+            and ar4_stations._norm(t.get('station')) == ar4_stations._norm(s['name'])):
+      AI_STATIONS.set_slot(s['name'], home, {'x': G[0], 'y': G[1], 'z': G[2], 'roll': roll})
+      res['slot_updated'] = home
+  res['holding'] = t['name'] if t is not None else 'an unlisted tool'
+  return res
+
+
+def ai_return_tool(tool=None, station=None, slot=None):
+  """Hang a held tool back on its slot: the removal moves in reverse, open, back out."""
+  t = AI_STATIONS.tool(tool or AI_STATIONS.holding) if (tool or AI_STATIONS.holding) else None
+  if t is not None:
+    station = station or t.get('station')
+    slot = slot or t.get('slot')
+  try:
+    s = _ai_station(station)
+  except RuntimeError as e:
+    return {'ok': False, 'error': str(e)}
+  if slot in (None, ''):
+    return {'ok': False, 'error': f"no slot given and the {t['name'] if t else 'tool'} has no slot in the tool list"}
+  slot = str(slot)
+  if slot.endswith('.0'):
+    slot = slot[:-2]
+  pos = s['slots'].get(slot)
+  if not pos:
+    return {'ok': False, 'error': f"where slot {slot} is on '{s['name']}' is not known yet: it is learned the "
+                                  "first time its tool is fetched from it"}
+  r = s['rules']
+  R = _ai_st_R(s, pos.get('roll', 0.0) - float(r.get('roll_trim', 0.0)))
+  _, out, _, _ = _ai_st_frame(s)
+  G = np.array([pos['x'], pos['y'], pos['z']], float)
+  pts = _ai_st_path(s, G)
+  Q = pts[-1] + out * float(r['standoff_mm'])
+  spd, travel = r['speed'], _ai_f('AImoveSpeed', 25.0)
+  steps = [('go to the station', lambda: ai_move_joints(s['look_joints'], travel)),
+           ('move in front of the slot', lambda: _ai_st_move(Q, R, False, None)),
+           ('line up with the slot', lambda: _ai_st_move(pts[-1], R, True, spd))]
+  for (d, mm), p in zip(reversed(r['removal']), reversed(pts[:-1])):
+    steps.append((f'hang it back (reverse of {d} {mm:g} mm)', lambda p=p: _ai_st_move(p, R, True, spd)))
+  steps += [('open the gripper', lambda: ai_gripper('open')),
+            ('back away from the rack', lambda: _ai_st_move(G + out * float(r['standoff_mm']), R, True, spd)),
+            ('back to the station photo pose', lambda: ai_move_joints(s['look_joints'], travel))]
+  res = _ai_run_sequence(steps)
+  if res.get('ok'):
+    if t is not None and ar4_stations._norm(AI_STATIONS.holding) == ar4_stations._norm(t['name']):
+      AI_STATIONS.set_holding('', 'in its slot')
+    elif t is not None:
+      AI_STATIONS.set_tool(t['name'], where='in its slot')
+    elif AI_STATIONS.holding:
+      AI_STATIONS.set_holding('', f'in slot {slot}')
+    res['returned_to'] = f"slot {slot} on {s['name']}"
+  return res
+
+
+def ai_hand_over():
+  j = AI_STATIONS.hand_over
+  if not j:
+    return {'ok': False, 'error': "no hand-over pose is taught (AI Robot Control tab, Stations page)"}
+  res = ai_move_joints(j, _ai_f('AImoveSpeed', 25.0))
+  if res.get('ok'):
+    RUN['ai_at_handover'] = True
+  return res
+
+
+def ai_gripper_cmd(action, tool=None):
+  """The AI's own gripper tool: opening at the hand-over pose hands a held tool to the user;
+  closing with a tool name (the user put it in the jaws) records that tool as held."""
+  if action == 'open' and AI_STATIONS.holding:
+    return _ai_open_releasing('handed to the user' if RUN.get('ai_at_handover') else 'released (not in its slot)')
+  said = ai_gripper(action)
+  if action == 'close' and tool and AI_STATIONS.tool(tool):
+    AI_STATIONS.set_holding(tool)
+  return said
+
+
+def ai_set_station_rules(station, **kw):
+  try:
+    s = AI_STATIONS.get(station or '')
+    if s is None:
+      raise ValueError(f"no station called '{station}'")
+    r = AI_STATIONS.set_rules(s['name'], confirmed=True, **kw)
+  except ValueError as e:
+    return {'ok': False, 'error': str(e)}
+  return {'ok': True, 'station': s['name'],
+          'rules': {'approach_from_mm': r['standoff_mm'], 'grip_out_from_face_mm': r['grip_out_mm'],
+                    'removal': ar4_stations.moves_text(r['removal']), 'speed_pct': r['speed'],
+                    'notes': r['notes']}}
+
+
+def ai_set_tool(name, tag=None, station=None, slot=None, replace=False, where=None):
+  try:
+    t = AI_STATIONS.set_tool(name, tag=tag, station=station, slot=slot, replace=bool(replace),
+                             where=where or None)
+  except ValueError as e:
+    return {'ok': False, 'error': str(e)}
+  return {'ok': True, 'tool': dict(t)}
+
+
+def ai_survey_save(station, found, save_anyway=False):
+  """Number every tool found on a station photo along the rack and (if the count fits the
+  tool list) record each position. Returns the numbered list + how it compares with the
+  tool list, for the AI to report and sort out with the user."""
+  try:
+    s = _ai_station(station)
+    numbered = AI_STATIONS.number_rack(s['name'], found)
+  except (RuntimeError, ValueError) as e:
+    return {'ok': False, 'error': str(e)}
+  listed = {str(t.get('slot')): t for t in AI_STATIONS.tools
+            if ar4_stations._norm(t.get('station')) == ar4_stations._norm(s['name']) and t.get('slot')}
+  gaps = [o['gap_mm'] for o in numbered if o['gap_mm'] is not None]
+  res = {'ok': True, 'station': s['name'], 'count': len(numbered), 'listed_tools': len(listed),
+         'numbered_from': f"{s.get('slot1_end', 'left')} end", 'positions': []}
+  for o in numbered:
+    t = listed.get(o['slot'])
+    res['positions'].append({'slot': o['slot'], 'seen_as': o['label'], 'gap_mm': o['gap_mm'],
+                             'listed_tool': t['name'] if t else None, 'listed_tag': t.get('tag') if t else None})
+  if gaps:
+    med = sorted(gaps)[len(gaps) // 2]
+    odd = [o['slot'] for o in numbered if o['gap_mm'] and (o['gap_mm'] > 1.6 * med or o['gap_mm'] < 0.5 * med)]
+    res['spacing_mm'] = round(med, 1)
+    if odd:
+      res['uneven_spacing_before'] = odd       # a gap here may be an empty position or a missed tool
+  fits = not listed or (len(numbered) == len(listed) and not res.get('uneven_spacing_before'))
+  if gaps:
+    double = [o['slot'] for o in numbered if o['gap_mm'] is not None and o['gap_mm'] < 0.3 * res['spacing_mm']]
+    if double:                                 # two finds on one spot: never a real layout
+      res['saved'] = False
+      res['why_not_saved'] = (f"positions {', '.join(double)} landed on the same spot as the one before "
+                              "(a measurement merged two tools) - not saved; try again or move the camera")
+      return res
+  if fits or save_anyway:
+    AI_STATIONS.replace_slots(s['name'], numbered)
+    res['saved'] = True
+  else:
+    res['saved'] = False
+    res['why_not_saved'] = (f"found {len(numbered)} tools but {len(listed)} positions are listed"
+                            if len(numbered) != len(listed) else "the spacing is uneven (a gap or a missed tool?)")
+  return res
+
+
+def ai_adjust_grip_angle(where, degrees, direction, station=None):
+  """'Turn the grip N degrees clockwise / counterclockwise' - with the sign worked out here.
+  table: as seen from above (= the camera's view at the look pose); changes the jaw angle
+  offset, which every table grip uses (+ = counterclockwise from above).
+  rack: as seen from the robot facing the rack (= the station photo); the station's trim."""
+  try:
+    deg = abs(float(degrees))
+  except (TypeError, ValueError):
+    return {'ok': False, 'error': f"degrees must be a number, got {degrees}"}
+  d = str(direction or '').lower().replace('-', '').replace(' ', '')
+  if d in ('counterclockwise', 'anticlockwise', 'ccw', 'left'):
+    sign = 1.0
+  elif d in ('clockwise', 'cw', 'right'):
+    sign = -1.0
+  else:
+    return {'ok': False, 'error': "direction must be 'clockwise' or 'counterclockwise'"}
+  if not 0 < deg <= 45:
+    return {'ok': False, 'error': "give 0-45 degrees"}
+  if str(where).lower().startswith('rack'):
+    s = AI_STATIONS.get(station or '')
+    if s is None:
+      return {'ok': False, 'error': f"no station called '{station}'"}
+    old = float(s['rules'].get('roll_trim', 0.0))
+    AI_STATIONS.set_rules(s['name'], roll_trim=old + sign * deg, confirmed=s['rules'].get('confirmed', True))
+    new = float(AI_STATIONS.get(s['name'])['rules']['roll_trim'])
+    return {'ok': True, 'where': f"rack '{s['name']}'", 'trim_deg_ccw': {'before': old, 'now': new},
+            'applies_to': 'every fetch and return at this station, from the next move'}
+  old = _ai_f('AIgripYawOff', 0.0)
+  new = round(old + sign * deg, 1)
+
+  def put():
+    aiGripYawEntry.delete(0, 'end')
+    aiGripYawEntry.insert(0, f"{new:g}")
+    ai_save_settings(quiet=True)
+  _ai_on_tk(put)
+  return {'ok': True, 'where': 'table', 'jaw_angle_offset_deg': {'before': old, 'now': new},
+          'applies_to': 'every table grip from the next find_objects'}
+
+
+def ai_set_holding(tool):
+  """The AI's correction tool: what the gripper holds ('' = nothing). The user is the
+  authority - this just records what they say."""
+  tool = str(tool or '').strip()
+  if tool and not AI_STATIONS.tool(tool):
+    return {'ok': False, 'error': f"no tool called '{tool}' in the list"}
+  prev = AI_STATIONS.holding
+  AI_STATIONS.set_holding(tool, 'in its slot' if not tool else 'released (not in its slot)')
+  return {'ok': True, 'holding': tool or None, 'was': prev or None}
+
+
+def ai_forget_tool(name):
+  return {'ok': AI_STATIONS.remove_tool(name)} if AI_STATIONS.tool(name) else \
+      {'ok': False, 'error': f"no tool called '{name}' in the list"}
+
+
+# ---- practice mode: virtual test objects ---------------------------------------------------
+# Simple coloured parts (and an open box to put them in) on a virtual table, so the whole loop
+# (camera -> AI -> coordinates -> motion -> grip) can be tried without any hardware. Closing
+# the gripper near a part attaches it to the TCP; opening drops it onto the table, or into the
+# box when it is over the box. Practice mode also forces the virtual camera and offline mode,
+# so the real robot never moves while the AI is looking at virtual parts.
+AI_TEST_COLORS = {'red': (0.86, 0.12, 0.12), 'blue': (0.15, 0.32, 0.92),
+                  'green': (0.12, 0.68, 0.24), 'yellow': (0.96, 0.80, 0.10),
+                  'orange': (0.95, 0.48, 0.10), 'purple': (0.55, 0.25, 0.80),
+                  'white': (0.96, 0.96, 0.96), 'black': (0.13, 0.13, 0.14)}
+AI_TEST_SHAPES = {'pen': 'Pen', 'wrench': 'Wrench', 'block': 'Block', 'ball': 'Ball'}
+AI_TEST_LONG = {'pen': 140.0, 'wrench': 150.0}   # long parts: length along local Y
+AI_TEST_FOOT = {'pen': 40.0, 'wrench': 45.0, 'block': 22.0, 'ball': 18.0}   # spacing radius (mm)
+AI_TEST_KINDS = (("red pen", 'pen', 'red'), ("blue pen", 'pen', 'blue'),      # the starter set
+                 ("green block", 'block', 'green'), ("yellow ball", 'ball', 'yellow'))
+AI_BOX = {'inner': 160.0, 'wall': 5.0, 'height': 45.0, 'floor': 4.0}
+# Practice table (mm, robot base frame; Y is centred on the look pose). Checked with the IK:
+# the gripper reaches every point of it straight down, at pick and hover height, at any grip
+# angle. Closer than X ~245 the arm cannot point straight down; past ~500 the corners fail.
+AI_PRACTICE_TABLE = {'x0': 245.0, 'x1': 495.0, 'half_y': 200.0}
+RUN['ai_practice'] = False
+
+
+def _ai_obj_actor(kind, color):
+  src, half = ar4_rl.builtin_source(kind)  # the same shapes the grip training uses
+  mapper = vtk.vtkPolyDataMapper()
+  mapper.SetInputConnection(src.GetOutputPort())
+  act = vtk.vtkActor()
+  act.SetMapper(mapper)
+  act.GetProperty().SetColor(*color)
+  act.GetProperty().SetSpecular(0.25)
+  return act, half
+
+
+def _ai_obj_set(o, W):
+  o['W'] = W
+  o['actor'].SetUserMatrix(_vtk_from_np(W))
+
+
+def _ai_table_top():
+  return _ai_heights()['table_z'] + 0.5          # just above the floor grid
+
+
+def _ai_test_objects_alive():
+  ren = RUN.get('renderer')
+  return [o for o in AI_TEST_OBJECTS if ren is not None and o['ren'] is ren and RUN.get('vtk_running')]
+
+
+def _ai_box_alive():
+  b = RUN.get('ai_box')
+  ren = RUN.get('renderer')
+  return b if b is not None and ren is not None and b['ren'] is ren and RUN.get('vtk_running') else None
+
+
+def _ai_render():
+  if RUN.get('render_window') is not None:
+    RUN['render_window'].Render()
+
+
+def _ai_remove_parts(table=False):
+  """Remove the test objects and the box (and the practice table when table=True)."""
+  for o in AI_TEST_OBJECTS:
+    try:
+      o['ren'].RemoveActor(o['actor'])
+    except Exception:
+      pass
+  AI_TEST_OBJECTS.clear()
+  for key in (('ai_box', 'ai_table_actor') if table else ('ai_box',)):
+    t = RUN.pop(key, None)
+    if t is not None:
+      try:
+        t['ren'].RemoveActor(t['actor'])
+      except Exception:
+        pass
+  _ai_render()
+
+
+def ai_clear_test_objects():
+  _ai_remove_parts(table=True)
+
+
+def _ai_scene_ready():
+  """Open the virtual robot if needed and make sure the practice table is in it (Tk thread)."""
+  if not RUN.get('vtk_running') or RUN.get('render_window') is None:
+    launch_vtk_nonblocking(tab1)
+    RUN['ai_practice_opened_vr'] = True           # End practice closes it again
+  ren = RUN['renderer']
+  AI_TEST_OBJECTS[:] = [o for o in AI_TEST_OBJECTS if o['ren'] is ren]   # window was reopened
+  t = RUN.get('ai_table_actor')
+  if t is None or t['ren'] is not ren:
+    top = _ai_table_top()
+    T = AI_PRACTICE_TABLE
+    table = vtk.vtkCubeSource()
+    table.SetXLength(T['x1'] - T['x0'])
+    table.SetYLength(2 * T['half_y'])
+    table.SetZLength(6.0)
+    table.SetCenter((T['x0'] + T['x1']) / 2, _ai_f('AIlookY', 0.0), top - 3.0)
+    tm = vtk.vtkPolyDataMapper()
+    tm.SetInputConnection(table.GetOutputPort())
+    ta = vtk.vtkActor()
+    ta.SetMapper(tm)
+    ta.GetProperty().SetColor(0.80, 0.76, 0.68)
+    ta.PickableOff()
+    ren.AddActor(ta)
+    RUN['ai_table_actor'] = {'actor': ta, 'ren': ren}
+  return ren
+
+
+def _ai_foot(o):
+  """Spacing radius of a part on the table (a trained part carries its own)."""
+  return o.get('foot') or AI_TEST_FOOT.get(o['kind'], 25.0)
+
+
+def _ai_taken(skip=None):
+  """Footprints (x, y, radius) already on the table, for spacing new spots."""
+  out = [(o['W'][0, 3], o['W'][1, 3], _ai_foot(o))
+         for o in _ai_test_objects_alive() if o['attached'] is None and o is not skip]
+  b = _ai_box_alive()
+  if b is not None:
+    out.append((b['x'], b['y'], b['r']))
+  return out
+
+
+def _ai_reach_ok(x, y):
+  """The gripper can reach (x, y) straight down at pick and hover height, both along and
+  across (either way round for across)."""
+  hz = _ai_heights()
+  cur = [float(a) for a in RUN['VR_angles']]
+  ref = np.array(_tcp_pose_deg(cur)[3:])
+  try:
+    for z in (hz['pick_z'], hz['hover_z']):
+      for yaws in ((0.0,), (90.0, -90.0)):
+        if not any(_ai_ik_untwisted([x, y, z] + list(R_to_ar4(_ai_pick_R(a), ref=ref)), cur) is not None
+                   for a in yaws):
+          return False
+  except Exception:
+    return True                       # can't tell: don't block placing
+  return True
+
+
+def _ai_free_spot(r, taken, shrink=0.0):
+  """A random spot on the practice table that the look-pose camera sees and the gripper
+  reaches, clear of `taken` and of imported CAD. Returns ((x, y), True), or the roomiest
+  spot found and False when the table is crowded."""
+  blocked = []
+  for _name, _act in imported_actors.items():
+    try:
+      b = _act.GetBounds()
+      blocked.append((b[0] - 30, b[1] + 30, b[2] - 30, b[3] + 30))
+    except Exception:
+      pass
+  T = AI_PRACTICE_TABLE
+  lx, cy = _ai_f('AIlookX', 300.0), _ai_f('AIlookY', 0.0)
+  half_view = math.tan(math.radians(_ai_f('AIcamFov', 60.0)) / 2.0) * max(_ai_f('AIlookH', 300.0), 50.0)
+  m = min(r, 30.0) + shrink                   # keep the part (or box) on the table
+  x0 = max(T['x0'] + m, lx - (half_view * 0.75 - 40.0))   # image height ~ 3/4 of its width
+  x1 = min(T['x1'] - m, lx + (half_view * 0.75 - 40.0))
+  y0 = max(cy - T['half_y'] + m, cy - (half_view - 40.0))
+  y1 = min(cy + T['half_y'] - m, cy + (half_view - 40.0))
+  if x1 < x0:
+    x0 = x1 = (T['x0'] + T['x1']) / 2
+  if y1 < y0:
+    y0 = y1 = cy
+  best, best_gap = ((x0 + x1) / 2, (y0 + y1) / 2), -1e9
+  for _ in range(400):
+    p = (_random.uniform(x0, x1), _random.uniform(y0, y1))
+    gap = min((math.hypot(p[0] - x, p[1] - y) - (r + q) for x, y, q in taken), default=1e9)
+    if any(bx0 <= p[0] <= bx1 and by0 <= p[1] <= by1 for bx0, bx1, by0, by1 in blocked):
+      gap -= 1000.0
+    if gap >= 8.0 and not _ai_reach_ok(*p):
+      gap = min(gap, 0.0) - 500.0
+    if gap > best_gap:
+      best, best_gap = p, gap
+    if gap >= 8.0:
+      return p, True
+  return best, False
+
+
+def _ai_lay_down(o, xy, yaw_deg=None):
+  """Put a part flat on the table at xy (random turn unless yaw_deg is given)."""
+  if yaw_deg is None:
+    yaw_deg = (_random.uniform(-180, 180) if o.get('rl') is not None else      # trained: either end
+               _random.uniform(-90, 90) if o['kind'] in AI_TEST_LONG else _random.uniform(0, 90))
+  o['in_box'] = False
+  _ai_obj_set(o, _H(_rot_axis([0, 0, 1], math.radians(yaw_deg)),
+                    np.array([xy[0], xy[1], _ai_table_top() + o['half']])))
+
+
+def _ai_add_part(kind, color, label=None, taken=None):
+  """Add one part (Tk thread). Returns (part, placed_without_crowding)."""
+  ren = _ai_scene_ready()
+  label = label or f"{color} {kind}"
+  names = {o['label'] for o in AI_TEST_OBJECTS}
+  if label in names:
+    n = 2
+    while f"{label} {n}" in names:
+      n += 1
+    label = f"{label} {n}"
+  taken = _ai_taken() if taken is None else taken
+  xy, ok = _ai_free_spot(AI_TEST_FOOT[kind], taken)
+  act, half = _ai_obj_actor(kind, AI_TEST_COLORS[color])
+  act.PickableOff()
+  o = {'label': label, 'kind': kind, 'half': half, 'actor': act, 'ren': ren,
+       'attached': None, 'top': _ai_table_top(), 'in_box': False}
+  _ai_lay_down(o, xy)
+  ren.AddActor(act)
+  AI_TEST_OBJECTS.append(o)
+  taken.append((xy[0], xy[1], AI_TEST_FOOT[kind]))
+  return o, ok
+
+
+def _ai_crowded_note():
+  ai_log('err', "The table is crowded (or imported CAD covers part of it), so some parts may "
+                "touch or be outside the camera view. Click Shuffle or remove something.")
+
+
+# ---- practice mode on / off ----------------------------------------------------------------
+def _ai_practice_on():
+  """Practice: the AI must see the virtual parts (virtual camera) and must not move the real
+  robot (offline). Returns False if a task is running (switching mid-task is unsafe)."""
+  if AI_ASSISTANT.busy.locked():
+    ai_log('err', "Stop the running AI task before changing the practice scene.")
+    return False
+  notes = []
+  if _ai_mode() != 'virtual':
+    RUN.setdefault('ai_practice_prev_cam', _ai_mode())
+    aiCamModeVar.set(_ai_mode_label['virtual'])
+    ai_save_settings(quiet=True)
+    notes.append("camera set to the virtual robot camera")
+  if not RUN['offlineMode']:
+    RUN['ai_practice_was_online'] = True          # End practice goes back online
+    set_offline_mode(True, reset_pose=False)
+    notes.append("offline mode on, so the real robot will not move")
+  if notes:
+    ai_log('tool', "Practice mode: " + "; ".join(notes) + ".")
+  return True
+
+
+def _ai_practice_off():
+  """End: put the camera back the way it was, and go back online if practice took the
+  program offline (and the robot is still connected)."""
+  notes = []
+  prev = RUN.pop('ai_practice_prev_cam', None)
+  if prev and _ai_mode() == 'virtual':
+    aiCamModeVar.set(_ai_mode_label[prev])
+    ai_save_settings(quiet=True)
+    notes.append(f"camera set back to \"{_ai_mode_label[prev]}\"")
+  if RUN.pop('ai_practice_was_online', False) and RUN['offlineMode']:
+    if robot_connected():
+      set_offline_mode(False)                     # the virtual robot jumps back to the real pose
+      notes.append("back online: the virtual robot shows the real robot again")
+    else:
+      notes.append("the robot is no longer connected, so it stays offline")
+  ai_log('tool', "Practice mode off" + (": " + "; ".join(notes) if notes else "") + ".")
+
+
+def _ai_practice_ready(starter=False):
+  """Every practice button goes through here: practice on, virtual robot open, table out."""
+  if not _ai_practice_on():
+    return False
+  _ai_scene_ready()
+  RUN['ai_practice'] = True
+  if starter and not _ai_test_objects_alive():
+    ai_new_practice_set(_checked=True)
+  _ai_render()
+  return True
+
+
+def ai_practice_toggle():
+  if RUN['ai_practice'] and RUN.get('vtk_running'):
+    if AI_ASSISTANT.busy.locked():
+      ai_log('err', "Stop the running AI task before ending practice.")
+      return
+    _ai_remove_parts(table=True)
+    RUN['ai_practice'] = False
+    _ai_practice_off()
+    if RUN.pop('ai_practice_opened_vr', False) and RUN.get('interactor') is not None:
+      AI_DRAG.clear()
+      on_close_event(RUN['interactor'], None)    # same as clicking the window's X
+  elif _ai_practice_ready(starter=True):
+    ai_log('tool', 'Practice started. Try "pick up the red pen" or "put the pens in the box".')
+
+
+def ai_new_practice_set(_checked=False):
+  """Replace whatever is out with the starter set."""
+  if not _checked and not _ai_practice_ready():
+    return
+  _ai_remove_parts()
+  if CAL.get('AIprovider') == 'trained' and _ai_put_trained_part():
+    return
+  taken, crowded = [], False
+  for label, kind, color in AI_TEST_KINDS:
+    crowded |= not _ai_add_part(kind, color, label, taken)[1]
+  _ai_render()
+  ai_log('tool', "Test objects on the virtual table: " + ", ".join(k[0] for k in AI_TEST_KINDS) + ".")
+  if crowded:
+    _ai_crowded_note()
+
+
+def _ai_put_trained_part():
+  """Trained Model: its own part on the virtual table (where it was trained to find it),
+  instead of the starter set. False if no usable model file is chosen."""
+  path = str(CAL.get('AItrainedFile') or '')
+  try:
+    data, part = ar4_rl.load_policy(path)
+  except Exception as e:
+    ai_log('err', f"Trained Model: could not load {os.path.basename(path) or 'the model file'} ({e}); "
+                  "using the starter set.")
+    return False
+  colour = (data.get('part') or {}).get('colour') or 'red'
+  where = (data.get('training') or {}).get('where', 'camera')
+  _o, clash = _rl_put_on_table(part, colour, where)
+  _ai_render()
+  ai_log('tool', f"Your trained part ({data.get('name', 'part')}) is on the virtual table " +
+         ("on the marked spot." if where == 'placed' else "at a random spot.") +
+         f" Try \"pick up the {data.get('name', 'part')}\".")
+  return True
+
+
+def ai_spawn_test_objects():                      # older name, kept for callers
+  if _ai_practice_ready():
+    ai_new_practice_set(_checked=True)
+
+
+def ai_add_practice_object(kind, color):
+  if not _ai_practice_ready():
+    return
+  o, ok = _ai_add_part(kind, color)
+  _ai_render()
+  ai_log('tool', f"Added a {o['label']} to the virtual table.")
+  if not ok:
+    _ai_crowded_note()
+
+
+def ai_shuffle_practice():
+  """Scatter every part that is not in the gripper to new random spots (box stays put)."""
+  if not _ai_practice_ready():
+    return
+  parts = [o for o in _ai_test_objects_alive() if o['attached'] is None]
+  if not parts:
+    ai_log('tool', "Nothing to shuffle: add some objects first.")
+    return
+  b = _ai_box_alive()
+  taken = [(b['x'], b['y'], b['r'])] if b is not None else []
+  crowded = False
+  for o in parts:
+    xy, ok = _ai_free_spot(_ai_foot(o), taken)
+    crowded |= not ok
+    _ai_lay_down(o, xy)
+    taken.append((xy[0], xy[1], _ai_foot(o)))
+  _ai_render()
+  ai_log('tool', "Shuffled the test objects.")
+  if crowded:
+    _ai_crowded_note()
+
+
+def ai_practice_box():
+  """Add an open box to put parts in, or remove it (its contents go back on the table)."""
+  if not _ai_practice_ready():
+    return
+  b = _ai_box_alive()
+  if b is not None:
+    b['ren'].RemoveActor(b['actor'])
+    RUN.pop('ai_box', None)
+    for o in _ai_test_objects_alive():
+      if o.get('in_box'):
+        W = o['W']
+        _ai_lay_down(o, (W[0, 3], W[1, 3]), math.degrees(math.atan2(W[1, 0], W[0, 0])))
+    _ai_render()
+    ai_log('tool', "Removed the box.")
+    return
+  ren = RUN['renderer']
+  inner, wall, h, floor = AI_BOX['inner'], AI_BOX['wall'], AI_BOX['height'], AI_BOX['floor']
+  r = inner / 2.0 + wall
+  # its own clear space, the whole box on the table
+  xy, ok = _ai_free_spot(r, _ai_taken(), shrink=max(0.0, r - 30.0))
+  top = _ai_table_top()
+  app = vtk.vtkAppendPolyData()
+  out = inner + 2 * wall
+  for cx, cy, sx, sy, sz, cz in ((0, 0, out, out, floor, floor / 2),                    # floor
+                                 (0, (inner + wall) / 2, out, wall, h, h / 2),           # walls
+                                 (0, -(inner + wall) / 2, out, wall, h, h / 2),
+                                 ((inner + wall) / 2, 0, wall, inner, h, h / 2),
+                                 (-(inner + wall) / 2, 0, wall, inner, h, h / 2)):
+    c = vtk.vtkCubeSource()
+    c.SetXLength(sx)
+    c.SetYLength(sy)
+    c.SetZLength(sz)
+    c.SetCenter(cx, cy, cz)
+    app.AddInputConnection(c.GetOutputPort())
+  m = vtk.vtkPolyDataMapper()
+  m.SetInputConnection(app.GetOutputPort())
+  act = vtk.vtkActor()
+  act.SetMapper(m)
+  act.GetProperty().SetColor(0.58, 0.40, 0.24)          # cardboard brown
+  act.PickableOff()
+  act.SetUserMatrix(_vtk_from_np(_H(np.eye(3), np.array([xy[0], xy[1], top]))))
+  ren.AddActor(act)
+  RUN['ai_box'] = {'actor': act, 'ren': ren, 'x': xy[0], 'y': xy[1], 'r': r,
+                   'inner': inner, 'floor': floor}
+  _ai_render()
+  ai_log('tool', 'Added a brown box. Try "put the red pen in the box".')
+  if not ok:
+    _ai_crowded_note()
+
+
+def ai_practice_clear():
+  """Remove the parts and the box but stay in practice mode."""
+  if not _ai_practice_ready():
+    return
+  _ai_remove_parts()
+  ai_log('tool', "Cleared the practice table.")
+
+
+# ---- Ctrl + drag a test object (or the box) in the virtual robot --------------------------
+# Called from CustomInteractorStyle on the viewer's own events (VTK work only, no Tk).
+AI_DRAG = {}
+
+
+def _ai_mouse_on_plane(x, y, z):
+  """Where the mouse ray at display (x, y) crosses the horizontal plane at height z."""
+  ren = RUN.get('renderer')
+  if ren is None:
+    return None
+  pts = []
+  for dz in (0.0, 1.0):
+    ren.SetDisplayPoint(float(x), float(y), dz)
+    ren.DisplayToWorld()
+    w = ren.GetWorldPoint()
+    if abs(w[3]) < 1e-12:
+      return None
+    pts.append(np.array(w[:3]) / w[3])
+  d = pts[1] - pts[0]
+  if abs(d[2]) < 1e-9:
+    return None
+  t = (z - pts[0][2]) / d[2]
+  return pts[0] + t * d if t >= 0 else None
+
+
+def _ai_drag_begin(x, y):
+  """Ctrl + press: grab the part (or else the box) under the mouse. True if one was grabbed."""
+  best = None
+  for o in _ai_test_objects_alive():
+    if o['attached'] is not None:
+      continue
+    c = o['W'][:3, 3]
+    p = _ai_mouse_on_plane(x, y, c[2])
+    if p is None:
+      continue
+    if o['kind'] in AI_TEST_LONG:                  # distance to the part's axis
+      axis = o['W'][:3, 1]
+      L = AI_TEST_LONG[o['kind']] / 2.0
+      q = c + axis * max(-L, min(L, float((p - c) @ axis)))
+      d, tol = math.hypot(p[0] - q[0], p[1] - q[1]), 16.0
+    elif o.get('rl') is not None:                  # trained part: anywhere on its outline box
+      loc = np.linalg.inv(o['W']) @ np.array([p[0], p[1], c[2], 1.0])
+      L, Wd = o['rl'].size[0] / 2.0 + 6.0, o['rl'].size[1] / 2.0 + 6.0
+      d, tol = max(0.0, abs(loc[0]) - L) + max(0.0, abs(loc[1]) - Wd), 0.5
+    else:
+      d, tol = math.hypot(p[0] - c[0], p[1] - c[1]), o['half'] + 8.0
+    if d <= tol and (best is None or d < best[0]):
+      best = (d, o, p)
+  if best is not None:
+    _d, o, p = best
+    AI_DRAG.update(what='part', o=o, z=float(o['W'][2, 3]),
+                   off=(p[0] - o['W'][0, 3], p[1] - o['W'][1, 3]))
+    return True
+  b = _ai_box_alive()
+  if b is not None:
+    z = _ai_table_top() + AI_BOX['height']
+    p = _ai_mouse_on_plane(x, y, z)
+    if p is not None and abs(p[0] - b['x']) <= b['r'] + 5 and abs(p[1] - b['y']) <= b['r'] + 5:
+      AI_DRAG.update(what='box', z=z, off=(p[0] - b['x'], p[1] - b['y']))
+      return True
+  return False
+
+
+def _ai_drag_move(x, y):
+  if not AI_DRAG:
+    return
+  p = _ai_mouse_on_plane(x, y, AI_DRAG['z'])
+  if p is None:
+    return
+  nx, ny = p[0] - AI_DRAG['off'][0], p[1] - AI_DRAG['off'][1]
+  if AI_DRAG['what'] == 'part':
+    W = AI_DRAG['o']['W'].copy()
+    W[0, 3], W[1, 3] = nx, ny
+    _ai_obj_set(AI_DRAG['o'], W)
+  else:
+    b = _ai_box_alive()
+    if b is None:
+      return
+    dx, dy = nx - b['x'], ny - b['y']
+    b['x'], b['y'] = nx, ny
+    b['actor'].SetUserMatrix(_vtk_from_np(_H(np.eye(3), np.array([nx, ny, _ai_table_top()]))))
+    for o in _ai_test_objects_alive():             # the box carries what is in it
+      if o.get('in_box') and o['attached'] is None:
+        W = o['W'].copy()
+        W[0, 3] += dx
+        W[1, 3] += dy
+        _ai_obj_set(o, W)
+  _ai_render()
+
+
+def _ai_drag_end(x, y):
+  if not AI_DRAG:
+    return
+  _ai_drag_move(x, y)
+  what, o = AI_DRAG.get('what'), AI_DRAG.get('o')
+  AI_DRAG.clear()
+  if what == 'part':
+    W = o['W']
+    px, py = W[0, 3], W[1, 3]
+    b = _ai_box_alive()
+    inside = (b is not None and abs(px - b['x']) < b['inner'] / 2 and abs(py - b['y']) < b['inner'] / 2)
+    W = W.copy()
+    W[2, 3] = o['top'] + (b['floor'] if inside else 0.0) + o['half']
+    _ai_obj_set(o, W)
+    o['in_box'] = inside
+    _ai_render()
+    where = "in the box" if inside else f"at X{px:.0f} Y{py:.0f}"
+    ai_log('tool', f"Moved the {o['label']} {where}.")
+  else:
+    b = _ai_box_alive()
+    if b is None:
+      return
+    px, py = b['x'], b['y']
+    ai_log('tool', f"Moved the box to X{px:.0f} Y{py:.0f}.")
+  if not _ai_reach_ok(px, py):
+    ai_log('err', "That spot is outside what the gripper can reach straight down; the AI "
+                  "will not be able to pick there.")
+
+
+RUN['vr_drag'] = {'begin': _ai_drag_begin, 'move': _ai_drag_move, 'end': _ai_drag_end}
+
+
+def _ai_practice_banner():
+  """Keep the practice panel honest: amber while practising, red if the real robot is online."""
+  try:
+    on = RUN['ai_practice']
+    open_ = bool(RUN.get('vtk_running'))
+    if on and not open_ and not AI_ASSISTANT.busy.locked():
+      # the virtual robot window was closed by hand: end practice as End practice would
+      RUN['ai_practice'] = False
+      RUN.pop('ai_practice_opened_vr', None)
+      _ai_practice_off()
+      on = False
+    parts = bool(_ai_test_objects_alive())
+    grip_open = RUN.get('rl_window') is not None
+    aiPracticeBut.config(text="End practice" if on and open_ else "Start practice",
+                         state='disabled' if grip_open and not on else 'normal')
+    if (on or parts) and _ai_real_robot():
+      txt, col = ("The robot is ONLINE - AI moves will drive the REAL robot. "
+                  "Click Run Offline, or End practice."), ui.C['danger']
+    elif grip_open and not on:
+      txt, col = ("Grip training is open - use Test on Virtual Robot in that window."), ui.C['muted']
+    elif on and not open_:
+      txt, col = "PRACTICE - virtual robot only. The real robot will not move.", ui.C['caution']
+    elif on:
+      txt, col = "PRACTICE - virtual robot only. The real robot will not move.", ui.C['caution']
+    else:
+      txt, col = ("Try the AI on the virtual robot with test objects - no hardware moves.",
+                  ui.C['muted'])
+    aiPracticeLab.config(text=txt, foreground=col)
+    if on or parts:
+      aiPracticeMain.config(text=txt, foreground=col)
+      aiPracticeMain.grid()
+    else:
+      aiPracticeMain.grid_remove()
+  except tk.TclError:
+    pass
+  root.after(500, _ai_practice_banner)
+
+
+def _ai_vr_hook():
+  """Called by the viewer loop when the robot moved: carry the gripped test object."""
+  objs = _ai_test_objects_alive()
+  if not any(o['attached'] is not None for o in objs):
+    return
+  tcp = _robot_tcp_world()
+  for o in objs:
+    if o['attached'] is not None:
+      _ai_obj_set(o, tcp @ o['attached'])
+
+
+RUN.setdefault('vr_hooks', []).append(_ai_vr_hook)
+
+
+def _ai_virtual_grip(action):
+  """Grip/release on the virtual test objects (Tk thread). Returns a sentence or ''."""
+  objs = _ai_test_objects_alive()
+  if not objs:
+    return ''
+  tcp = _robot_tcp_world()
+  p = tcp[:3, 3]
+  if action == 'close':
+    said = _rl_virtual_close(objs, p)          # a trained part: the grip rules decide
+    if said:
+      return said
+    best, best_d = None, 1e9
+    for o in objs:
+      if o['attached'] is not None or o.get('rl') is not None:
+        continue
+      c = o['W'][:3, 3]
+      if o['kind'] in AI_TEST_LONG:             # distance to the part's axis segment
+        axis = o['W'][:3, 1]
+        L = AI_TEST_LONG[o['kind']] / 2.0 - 5.0
+        t = max(-L, min(L, float((p - c) @ axis)))
+        q = c + axis * t
+        dxy = math.hypot(p[0] - q[0], p[1] - q[1])
+      else:
+        dxy = math.hypot(p[0] - c[0], p[1] - c[1])
+      dz = abs(p[2] - c[2])
+      if dxy < 22.0 and dz < o['half'] + 18.0 and dxy < best_d:
+        best, best_d = o, dxy
+    if best is None:
+      near = min(objs, key=lambda o: math.hypot(p[0] - o['W'][0, 3], p[1] - o['W'][1, 3]))
+      d = math.hypot(p[0] - near['W'][0, 3], p[1] - near['W'][1, 3])
+      return (f"closed on nothing (nearest object: {near['label']}, {d:.0f} mm away horizontally, "
+              f"gripper {p[2] - near['W'][2, 3]:+.0f} mm above its center)")
+    best['attached'] = np.linalg.inv(tcp) @ best['W']
+    return f"gripped the {best['label']} (virtual)"
+  for o in objs:
+    if o['attached'] is not None:
+      W = o['W']
+      yaw = math.atan2(W[1, 0], W[0, 0])
+      x, y = W[0, 3], W[1, 3]
+      z, where = o['top'] + o['half'], ''
+      b = _ai_box_alive()
+      if b is not None and abs(x - b['x']) < b['inner'] / 2 and abs(y - b['y']) < b['inner'] / 2:
+        z, where = o['top'] + b['floor'] + o['half'], ' into the box'
+      _ai_obj_set(o, _H(_rot_axis([0, 0, 1], yaw), np.array([x, y, z])))
+      o['attached'] = None
+      o['in_box'] = bool(where)
+      RUN['render_window'].Render()
+      return f"released the {o['label']}{where} (virtual)"
+  return ''
+
+
+# ---- grip training (ar4_rl): the trained part in the virtual robot ------------------------
+GRIP_RL_DIR = os.path.join(DIR, ar4_rl.POLICY_DIR_NAME)
+RUN['rl_rules'] = None             # referee settings the virtual grip uses (set by the window)
+RUN['rl_last'] = None              # last virtual grip of a trained part: score_grip result
+
+
+def _rl_gripper_settings():
+  """Gripper sizes for training and the virtual grip (saved in the calibration file)."""
+  return ar4_rl.gripper({k: CAL.get('RLgrip_' + k) for k in ar4_rl.GRIPPER_DEFAULTS})
+
+
+def _rl_rule_settings():
+  """The referee's rules (saved in the calibration file; blank = the default)."""
+  return ar4_rl.rules({k: CAL.get('RLrule_' + k) for k in ar4_rl.RULE_DEFAULTS if CAL.get('RLrule_' + k)})
+
+
+def _rl_reward_settings():
+  out = dict(ar4_rl.REWARDS)
+  for k in out:
+    try:
+      out[k] = float(CAL.get('RLreward_' + k))
+    except (TypeError, ValueError):
+      pass
+  return out
+
+
+def _rl_tool_world():
+  """World matrix of the gripper CAD in the virtual robot, or None (Tk thread)."""
+  act = RUN.get('tool_actor')
+  if act is None or not RUN.get('vtk_running'):
+    return None
+  try:
+    return _tool_parent_world() @ _np_from_vtk(act.GetMatrix())
+  except Exception:
+    return None
+
+
+def _rl_jaw_dir():
+  """World XY direction the virtual jaws close along (unit). The servo gripper's jaws
+  close along its CAD Y axis; any other tool: the TCP's Y axis."""
+  v = _robot_tcp_world()[:3, 1]
+  M = _rl_tool_world()
+  if M is not None and 'servo gripper' in str(RUN.get('tool_filename', '')).lower():
+    v = M[:3, :3] @ np.array([0.0, 1.0, 0.0])
+  d = np.array(v[:2], float)
+  n = float(np.linalg.norm(d))
+  return d / n if n > 1e-6 else np.array([1.0, 0.0])
+
+
+def _rl_phi0():
+  """Jaw direction (deg, world) when the gripper points down at yaw 0, so a pick can turn
+  the virtual jaws to any direction: yaw = jaw - phi0 (Tk thread)."""
+  R = _robot_tcp_world()[:3, :3]
+  j = R.T @ np.append(_rl_jaw_dir(), 0.0)            # jaw direction in the TCP frame
+  w = _ai_pick_R(0.0) @ j
+  return math.degrees(math.atan2(w[1], w[0]))
+
+
+def _rl_measure_gripper():
+  """Measure the virtual gripper: fingertips below the TCP and the jaw gap in the CAD.
+  Returns a dict, or None when the virtual robot / gripper is not open (Tk thread)."""
+  M = _rl_tool_world()
+  act = RUN.get('tool_actor')
+  if M is None or act is None:
+    return None
+  from vtk.util.numpy_support import vtk_to_numpy
+  pd = act.GetMapper().GetInput()
+  if pd is None or pd.GetNumberOfPoints() == 0:
+    return None
+  P = vtk_to_numpy(pd.GetPoints().GetData()).astype(float)
+  P = P @ M[:3, :3].T + M[:3, 3]
+  tcp = _robot_tcp_world()
+  L = (P - tcp[:3, 3]) @ tcp[:3, :3]                 # TCP frame: +Z points out of the tool
+  tip = float(L[:, 2].max())
+  out = {'tip_below': round(tip, 1), 'file': RUN.get('tool_filename', '')}
+  if 'servo gripper' in str(out['file']).lower():
+    j = tcp[:3, :3].T @ (M[:3, :3] @ np.array([0.0, 1.0, 0.0]))
+    near = L[L[:, 2] > tip - 12.0]
+    u = near @ j
+    if (u > 2).any() and (u < -2).any():
+      out['cad_gap'] = round(float(u[u > 2].min() - u[u < -2].max()), 1)
+  return out
+
+
+def _rl_virtual_close(objs, p):
+  """Gripper closed in the virtual robot near a trained part: the referee's rules (no
+  errors added - this is the real geometry) and the dice decide. Returns a sentence, or ''
+  when no trained part is near the jaws."""
+  for o in objs:
+    part = o.get('rl')
+    if part is None or o['attached'] is not None:
+      continue
+    F = o['W'] @ _H(np.eye(3), np.array([0.0, 0.0, -o['half']]))   # part frame, z = 0 on the table
+    Fi = np.linalg.inv(F)
+    g = Fi @ np.append(p, 1.0)
+    if (abs(g[0]) > part.size[0] / 2 + 25 or abs(g[1]) > part.size[1] / 2 + 25
+            or g[2] > part.size[2] + 40):
+      continue
+    jw = Fi[:3, :3] @ np.append(_rl_jaw_dir(), 0.0)
+    jaw = math.degrees(math.atan2(jw[1], jw[0]))
+    res = ar4_rl.score_grip(part, g[:2], jaw, g[2], _rl_gripper_settings(),
+                            RUN.get('rl_rules') or _rl_rule_settings())
+    res['at'] = (float(g[0]), float(g[1]), jaw, float(g[2]))
+    RUN['rl_last'] = res
+    if res['fail']:
+      res['held'] = False
+      lead = "CRASH (virtual): " if res['fail'] in ar4_rl.CRASHES else ""
+      return f"{lead}closed on the {o['label']}, but {res['why']}"
+    res['held'] = _random.random() < res['quality']
+    if res['held']:
+      o['attached'] = np.linalg.inv(_robot_tcp_world()) @ o['W']
+      return f"gripped the {o['label']} (virtual; {res['why']})"
+    return f"the {o['label']} slipped out of the jaws (virtual; {res['why']})"
+  return ''
+
+
+def _rl_grip_pose(x, y, axis, grip, real):
+  """A learned grip (part frame) -> robot pick pose. x, y: the part's centre (None = the marked
+  spot: the look pose's X/Y, long side pointing away from the robot); axis: its long side
+  (deg). Real robot: the AI's jaw convention (jaw offset setting). Virtual: the virtual jaws'
+  true direction, so the virtual grip check sees the grip that was learned.
+  Returns dict(x, y, yaw, z, lines) - lines explain the maths, for the trace."""
+  if x is None:
+    x, y, axis = _ai_f('AIlookX', 300.0), _ai_f('AIlookY', 0.0), 0.0
+  off = _ai_f('AIgripYawOff', 0.0)
+  a = math.radians(axis)
+  gx, gy = x + grip['along'] * math.cos(a), y + grip['along'] * math.sin(a)
+  jaw = axis + 90.0 + grip['angle']
+  if real:
+    yaw = ar4_camcal.wrap90(jaw + off)
+    how = f"jaw offset setting {off:+.1f}°"
+  else:
+    yaw = ar4_camcal.wrap90(jaw - _ai_on_tk(_rl_phi0))
+    how = "the virtual gripper's jaw direction"
+  table = _ai_heights()['table_z']
+  z = table + grip['height']
+  lines = [f"Part centre X {x:.1f} Y {y:.1f}, long side at {ar4_camcal.wrap90(axis):.1f}°",
+           f"Grip centre = centre + along × long-side direction = X {gx:.1f} Y {gy:.1f}",
+           f"Jaws = long side + 90° + angle = {ar4_camcal.wrap90(jaw):.1f}° -> gripper yaw {yaw:.1f}° ({how})",
+           f"Grip height = table {table:.1f} + height {grip['height']:.1f} = Z {z:.1f}"]
+  return {'x': gx, 'y': gy, 'yaw': yaw, 'z': z, 'lines': lines}
+
+
+def ai_learned_pose(x, y, axis):
+  """Bridge for Trained Model: its learned grip -> pick pose."""
+  data = getattr(AI_ASSISTANT, '_cfg', {}).get('trained') or {}
+  return ai_skill_pose(data, x, y, axis)
+
+
+def ai_skill_pose(data, x, y, axis):
+  """Bridge for pick_trained (an AI using a trained grip): that model's grip -> pick pose."""
+  grip = {k: float(v) for k, v in (data.get('grip') or {}).items()}
+  return _rl_grip_pose(x, y, axis, grip, _ai_real_robot())
+
+
+def ai_colour_find(colour, label):
+  """Bridge for Trained Model: the colour finder on the last photo."""
+  return ar4_rl.find_colour(RUN.get('ai_capture_bgr'), colour, label)
+
+
+def _rl_virtual_open():
+  """Practice is on and the virtual robot window is open (the grip window's Close button)."""
+  return bool(RUN.get('ai_practice')) and bool(RUN.get('vtk_running'))
+
+
+def _rl_put_on_table(part, colour, mode):
+  """Put the trained part on the practice table: at the marked spot ('placed') or anywhere,
+  turned any way ('camera'). Replaces an earlier trained part (Tk thread)."""
+  ren = _ai_scene_ready()
+  for o in [o for o in AI_TEST_OBJECTS if o.get('rl') is not None]:
+    try:
+      o['ren'].RemoveActor(o['actor'])
+    except Exception:
+      pass
+    AI_TEST_OBJECTS.remove(o)
+  half = float(part.size[2]) / 2.0
+  tris = part.tris.copy()
+  tris[..., 2] -= half                       # centred like the other test objects
+  mapper = vtk.vtkPolyDataMapper()
+  mapper.SetInputData(ar4_rl.polydata_from_triangles(tris))
+  act = vtk.vtkActor()
+  act.SetMapper(mapper)
+  act.GetProperty().SetColor(*AI_TEST_COLORS.get(colour, AI_TEST_COLORS['blue']))
+  act.GetProperty().SetSpecular(0.25)
+  act.PickableOff()
+  foot = float(max(part.size[0], part.size[1])) / 2.0 + 10.0
+  o = {'label': part.name, 'kind': 'trained', 'half': half, 'actor': act, 'ren': ren,
+       'attached': None, 'top': _ai_table_top(), 'in_box': False, 'rl': part, 'foot': foot}
+  if mode == 'placed':
+    xy, yaw = (_ai_f('AIlookX', 300.0), _ai_f('AIlookY', 0.0)), 0.0
+    taken = _ai_taken()
+    clash = any(math.hypot(xy[0] - x, xy[1] - y) < foot + r for x, y, r in taken)
+  else:
+    xy, ok = _ai_free_spot(foot, _ai_taken())
+    yaw, clash = None, not ok
+  _ai_lay_down(o, xy, yaw)
+  ren.AddActor(act)
+  AI_TEST_OBJECTS.append(o)
+  _ai_render()
+  return o, clash
+
+
+AI_GRIP_TYPES = {"Servo (Nano / Mega IO board)": 'servo',
+                 "Digital output - pneumatic (Nano / Mega)": 'output',
+                 "Modbus coil (PLC through the Teensy)": 'mb_coil',
+                 "Modbus register (PLC through the Teensy)": 'mb_reg'}
+
+
+def _ai_grip_type():
+  t = str(CAL.get('AIgripType', 'servo'))
+  return t if t in AI_GRIP_TYPES.values() else 'servo'
+
+
+def _ai_grip_int(key):
+  try:
+    return int(round(float(str(CAL.get(key, AI_SETTING_KEYS[key])).strip())))
+  except (TypeError, ValueError):
+    raise RuntimeError(f"gripper setting {key} is not a number: '{CAL.get(key)}'")
+
+
+def _ai_grip_hardware(action):
+  """Operate the real gripper the way the Robot page's Gripper settings say, then wait the
+  set time for it to finish moving. Returns what was done, or None when the device it
+  needs (IO board, or the Teensy for Modbus) is not connected. Raises on a rejected command."""
+  close = action == 'close'
+  kind = _ai_grip_type()
+  if kind in ('servo', 'output'):
+    nano = RUN.get('nano')
+    if not (nano and nano.is_connected()):
+      return None
+    if kind == 'servo':
+      num = _ai_grip_int('AIgripServo')
+      pos = _ai_grip_int('AIgripClosePos' if close else 'AIgripOpenPos')
+      resp = nano.command({"cmd": "servo", "num": num, "pos": pos})
+      what = f"servo {num} to {pos}°"
+    else:
+      pin = _ai_grip_int('AIgripPin')
+      on = 1 if _ai_grip_int('AIgripCloseState') else 0
+      state = on if close else 1 - on
+      resp = nano.command({"cmd": "set_output", "pin": pin, "state": state})
+      what = f"output {pin} = {state}"
+    if str(resp).startswith("Error"):
+      raise RuntimeError(f"IO board rejected the gripper command ({what}): {resp}")
+  else:
+    if not _ai_real_robot():
+      return None
+    coil = kind == 'mb_coil'
+    slave, addr = _ai_grip_int('AIgripSlave'), _ai_grip_int('AIgripAddr')
+    val = _ai_grip_int('AIgripCloseVal' if close else 'AIgripOpenVal')
+    if coil:
+      val = 1 if val else 0
+    resp = RUN['robot'].command({"cmd": "modbus_write_coil" if coil else "modbus_write_register",
+                                 "slave_id": slave, "address": addr, "value": val})
+    what = f"Modbus {'coil' if coil else 'register'} {addr} on slave {slave} = {val}"
+    if "Modbus Error" in str(resp) or is_error_response(resp):
+      raise RuntimeError(f"Modbus write failed ({what}): {resp}")
+  wait = max(0.0, _ai_f('AIgripWait', 1.0))
+  if wait:
+    time.sleep(wait)
+  return what
+
+
+def ai_gripper(action):
+  if action not in ('open', 'close'):
+    raise RuntimeError("gripper action must be 'open' or 'close'")
+  RUN['_grip_closed'] = (action == 'close')
+  parts = []
+  hw = _ai_grip_hardware(action)
+  if hw:
+    parts.append(f"gripper {'closed' if action == 'close' else 'opened'} ({hw})")
+  virt = _ai_on_tk(lambda: _ai_virtual_grip(action))
+  if virt:
+    parts.append(virt)
+  if not parts:
+    need = "IO board" if _ai_grip_type() in ('servo', 'output') else "robot (Teensy)"
+    parts.append(f"gripper {action} (simulated: no {need} connected)")
+  return "; ".join(parts)
+
+
+def ai_get_state():
+  pose = _tcp_pose_deg(RUN['VR_angles'])
+  hz = _ai_heights()
+  return {
+    'tcp': {k: round(v, 1) for k, v in zip(('x', 'y', 'z'), pose[:3])},
+    'joints_deg': [round(float(a), 1) for a in RUN['VR_angles']],
+    'joint_limits_deg': [[round(lo), round(hi)] for lo, hi in _ai_joint_limits()],
+    'gripper': 'closed' if RUN.get('_grip_closed') else 'open',
+    'table_z': hz['table_z'], 'pick_z': hz['pick_z'], 'hover_z': hz['hover_z'],
+    'place_z': hz['place_z'], 'drop_z': hz['drop_z'],
+    'look_pose': {'x': _ai_f('AIlookX', 300.0), 'y': _ai_f('AIlookY', 0.0), 'z': hz['look_z']},
+    'camera_mode': _ai_mode(),
+    'real_robot_connected': _ai_real_robot(),
+    'simulation_only': not _ai_real_robot(),
+    **AI_STATIONS.summary(),
+  }
+
+
+# ---- tab interface --------------------------------------------------------------------------
+AI_LOG_QUEUE = _queue.Queue()
+
+AI_RIGHT_W = 470                    # settings pane width (px)
+tabAI.grid_columnconfigure(0, weight=1)
+tabAI.grid_columnconfigure(1, weight=0, minsize=AI_RIGHT_W)
+tabAI.grid_rowconfigure(0, weight=1)
+
+_ai_left = ttk.Frame(tabAI, padding=8)
+_ai_left.grid(row=0, column=0, sticky='nsew')
+_ai_left.grid_columnconfigure(0, weight=1)
+_ai_left.grid_rowconfigure(0, weight=1)          # the camera view takes the spare height
+
+# Camera view: asks for half the screen's width and fills whatever room it gets; the photo
+# is scaled to fit (see _ai_show_preview). The label is placed, not gridded, so a big photo
+# can't push the frame (and the log under it) around.
+_ai_view = tk.Frame(_ai_left, bg=ui.C['surface'], highlightthickness=0,
+                    width=max(480, root.winfo_screenwidth() // 2), height=420)
+_ai_view.grid(row=0, column=0, columnspan=6, sticky='nsew', pady=(0, 8))
+aiPreview = tk.Label(_ai_view, text="Camera view appears here after the first photo",
+                     anchor='center', bg=ui.C['surface'], fg=ui.C['muted'], font=ui.F(11))
+aiPreview.place(relx=0, rely=0, relwidth=1, relheight=1)
+_ai_view.bind('<Configure>', lambda _e: _ai_preview_resized())
+
+aiTranscript = tk.Text(_ai_left, height=7, wrap='word', state='disabled',
+                       font=ui.F(11), relief='flat', padx=10, pady=8)
+aiTranscript.grid(row=1, column=0, columnspan=5, sticky='nsew')
+_ai_scroll = ttk.Scrollbar(_ai_left, command=aiTranscript.yview)
+_ai_scroll.grid(row=1, column=5, sticky='ns')
+aiTranscript.config(yscrollcommand=_ai_scroll.set)
+aiTranscript.tag_config('user', foreground=ui.C['accent'], font=ui.F(11, 'bold'))
+aiTranscript.tag_config('assistant', foreground=ui.C['fg'])
+aiTranscript.tag_config('tool', foreground=ui.C['muted'])
+aiTranscript.tag_config('err', foreground=ui.C['danger'])
+
+aiCmdEntry = ttk.Entry(_ai_left, font=ui.F(12))
+aiCmdEntry.grid(row=2, column=0, sticky='ew', pady=(8, 0))
+aiSendBut = ttk.Button(_ai_left, text="Send")
+aiSendBut.grid(row=2, column=1, padx=(6, 0), pady=(8, 0))
+aiTalkBut = ttk.Button(_ai_left, text="\U0001F3A4 Talk")
+aiTalkBut.grid(row=2, column=2, padx=(6, 0), pady=(8, 0))
+aiThinkBut = ttk.Button(_ai_left, text="\U0001F9E0 Thinking", command=lambda: ai_show_trace())
+aiThinkBut.grid(row=2, column=3, padx=(6, 0), pady=(8, 0))
+aiStopBut = ttk.Button(_ai_left, text="Stop")
+aiStopBut.grid(row=2, column=4, columnspan=2, padx=(6, 0), pady=(8, 0))
+# practice state under the chat as well (the controls are on the Practice tab): shown only
+# while practising, so "which robot is moving?" is always answered on the main view
+aiPracticeMain = ttk.Label(_ai_left, text="", font=ui.F(10, 'bold'))
+aiPracticeMain.grid(row=3, column=0, columnspan=6, sticky='w', pady=(6, 0))
+aiPracticeMain.grid_remove()
+# Repeat until stopped: run the same command again and again (a demo that runs on its own).
+# Always starts switched off. Each repeat is a fresh command (no step limit, no growing chat).
+_ai_rep = ttk.Frame(_ai_left)
+_ai_rep.grid(row=4, column=0, columnspan=6, sticky='ew', pady=(6, 0))
+aiRepeatVal = tk.IntVar(value=0)
+ttk.Checkbutton(_ai_rep, text="Repeat until stopped", variable=aiRepeatVal).pack(side='left')
+Label(_ai_rep, text="   pause (s)").pack(side='left')
+aiRepeatPauseEntry = ttk.Entry(_ai_rep, width=4, justify='center')
+aiRepeatPauseEntry.insert(0, str(CAL.get('AIrepeatPause', '3')))
+aiRepeatPauseEntry.pack(side='left', padx=(4, 0))
+Label(_ai_rep, text="   stop after").pack(side='left')
+aiRepeatFailsEntry = ttk.Entry(_ai_rep, width=3, justify='center')
+aiRepeatFailsEntry.insert(0, str(CAL.get('AIrepeatFails', '3')))
+aiRepeatFailsEntry.pack(side='left', padx=(4, 0))
+Label(_ai_rep, text="failures in a row").pack(side='left', padx=(4, 0))
+aiRepeatCount = Label(_ai_rep, text="", font=ui.F(10, 'bold'))
+aiRepeatCount.pack(side='left', padx=(12, 0))
+RUN['ai_repeat_stop'] = False
+
+_ai_right = ttk.Frame(tabAI, padding=(0, 8, 8, 8))
+_ai_right.grid(row=0, column=1, sticky='nsew')
+_ai_right.grid_rowconfigure(0, weight=1)
+_ai_right.grid_columnconfigure(0, weight=1)
+aiSettingsNb = ttk.Notebook(_ai_right)
+aiSettingsNb.grid(row=0, column=0, sticky='nsew')
+
+
+def _ai_page(title):
+  """Settings page whose contents scroll when they are taller than the window."""
+  outer = ttk.Frame(aiSettingsNb)
+  outer.grid_rowconfigure(0, weight=1)
+  outer.grid_columnconfigure(0, weight=1)
+  aiSettingsNb.add(outer, text=title)
+  cv = tk.Canvas(outer, highlightthickness=0, bd=0, bg=ui.C['bg'])
+  sb = ttk.Scrollbar(outer, orient='vertical', command=cv.yview)
+  cv.configure(yscrollcommand=sb.set)
+  cv.grid(row=0, column=0, sticky='nsew')
+  sb.grid(row=0, column=1, sticky='ns')
+  page = ttk.Frame(cv, padding=6)
+  page.grid_columnconfigure(0, weight=1)
+  win = cv.create_window((0, 0), window=page, anchor='nw')
+  page.bind('<Configure>', lambda _e: cv.configure(scrollregion=cv.bbox('all'), width=page.winfo_reqwidth()))
+  cv.bind('<Configure>', lambda e: cv.itemconfigure(win, width=e.width))
+
+  # the wheel scrolls the page while the pointer is over it (a list inside keeps its own)
+  ui.wheel_scroll(cv)
+  return page
+
+
+def _ai_note(parent, text, row, columnspan=4):
+  """Small grey help text under a setting."""
+  lab = Label(parent, text=text, style="Muted.TLabel", wraplength=AI_RIGHT_W - 90, justify='left')
+  lab.grid(row=row, column=0, columnspan=columnspan, sticky='w', pady=(0, 2))
+  return lab
+
+
+_ai_pg_ai = _ai_page("AI")
+_ai_pg_cam = _ai_page("Camera")
+_ai_pg_robot = _ai_page("Robot")
+_ai_pg_voice = _ai_page("Voice")
+_ai_pg_practice = _ai_page("Practice")
+
+# -- practice mode (virtual robot + test objects; see _ai_practice_ready)
+_ai_practice = LabelFrame(_ai_pg_practice, text="Practice mode (virtual robot)", padding=8)
+_ai_practice.grid(row=0, column=0, sticky='ew', pady=(0, 6))
+_ai_practice.grid_columnconfigure(0, weight=1)
+aiPracticeBut = ttk.Button(_ai_practice, text="Start practice", command=lambda: ai_practice_toggle())
+aiPracticeBut.grid(row=0, column=0, sticky='ew')
+aiPracticeLab = Label(_ai_practice, text="", font=ui.F(10, 'bold'), wraplength=AI_RIGHT_W - 70,
+                      justify='left')
+aiPracticeLab.grid(row=1, column=0, sticky='w', pady=(6, 0))
+_ai_note(_ai_practice, "Start opens the virtual robot, switches to the virtual camera and offline "
+                       "mode, and puts out a table with test objects. End puts everything back "
+                       "(camera, online) and closes the virtual robot.", row=2, columnspan=1)
+
+_ai_scene = LabelFrame(_ai_pg_practice, text="Table", padding=8)
+_ai_scene.grid(row=1, column=0, sticky='ew', pady=(0, 6))
+for _c in (0, 1):
+  _ai_scene.grid_columnconfigure(_c, weight=1)
+ttk.Button(_ai_scene, text="Shuffle", command=lambda: ai_shuffle_practice()).grid(
+    row=0, column=0, sticky='ew', padx=(0, 3))
+ttk.Button(_ai_scene, text="New set", command=lambda: ai_new_practice_set()).grid(
+    row=0, column=1, sticky='ew')
+ttk.Button(_ai_scene, text="Box (add / remove)", command=lambda: ai_practice_box()).grid(
+    row=1, column=0, sticky='ew', padx=(0, 3), pady=(4, 0))
+ttk.Button(_ai_scene, text="Clear table", command=lambda: ai_practice_clear()).grid(
+    row=1, column=1, sticky='ew', pady=(4, 0))
+_ai_note(_ai_scene, "Ctrl + drag an object (or the box) in the virtual robot to move it. Drop a "
+                    "part over the box and it lands inside.", row=2, columnspan=2)
+
+_ai_addbox = LabelFrame(_ai_pg_practice, text="Add an object", padding=8)
+_ai_addbox.grid(row=2, column=0, sticky='ew', pady=(0, 6))
+_ai_addbox.grid_columnconfigure(2, weight=1)
+aiPracShapeVar = tk.StringVar(value=AI_TEST_SHAPES['wrench'])
+tk.OptionMenu(_ai_addbox, aiPracShapeVar, *AI_TEST_SHAPES.values()).grid(row=0, column=0, sticky='w')
+aiPracColorVar = tk.StringVar(value='blue')
+tk.OptionMenu(_ai_addbox, aiPracColorVar, *AI_TEST_COLORS.keys()).grid(row=0, column=1, sticky='w', padx=(4, 0))
+ttk.Button(_ai_addbox, text="Add",
+           command=lambda: ai_add_practice_object(
+               {v: k for k, v in AI_TEST_SHAPES.items()}[aiPracShapeVar.get()],
+               aiPracColorVar.get())).grid(row=0, column=2, sticky='ew', padx=(6, 0))
+
+# -- grip training (reinforcement learning): its own window, see GripTrainWindow
+_ai_rlbox = LabelFrame(_ai_pg_practice, text="Model Training (reinforcement learning)", padding=8)
+_ai_rlbox.grid(row=3, column=0, sticky='ew', pady=(0, 6))
+_ai_rlbox.grid_columnconfigure(0, weight=1)
+ttk.Button(_ai_rlbox, text="Start Training Session", command=lambda: ai_show_grip_trainer()).grid(
+    row=0, column=0, sticky='ew')
+_ai_note(_ai_rlbox, "The virtual robot practises picking one part (a test shape or your own STL) "
+                    "hundreds of times and learns the grip that holds best. Save it, then choose "
+                    "\"Trained Model\" on the AI page to use it like any AI - on the virtual or "
+                    "the real robot.", row=1, columnspan=1)
+
+# -- AI model + key
+_ai_keybox = LabelFrame(_ai_pg_ai, text="AI model and key", padding=8)
+_ai_keybox.grid(row=0, column=0, sticky='ew', pady=(0, 6))
+_ai_keybox.grid_columnconfigure(0, weight=1)
+RUN['ai_provider'] = CAL['AIprovider']              # provider whose key/model the boxes show
+aiProviderVar = tk.StringVar(value=ar4_ai.PROVIDERS[RUN['ai_provider']]['label'])
+tk.OptionMenu(_ai_keybox, aiProviderVar, *AI_PROVIDER_LABELS.keys(),
+              command=lambda _v: ai_on_provider_change()).grid(row=0, column=0, columnspan=3, sticky='ew')
+aiModelBox = ttk.Combobox(_ai_keybox, width=28,
+                          values=ar4_ai.PROVIDERS[RUN['ai_provider']]['models'])
+aiModelBox.set(str(CAL.get(AI_MODEL_SLOTS[RUN['ai_provider']], '')))
+aiModelBox.grid(row=1, column=0, columnspan=3, sticky='ew', pady=(6, 0))
+aiModelBox.bind('<<ComboboxSelected>>', lambda _e: ai_save_settings(quiet=True))
+aiModelBox.bind('<FocusOut>', lambda _e: ai_save_settings(quiet=True))
+aiModelBox.bind('<Return>', lambda _e: ai_save_settings(quiet=True))
+aiKeyEntry = ttk.Entry(_ai_keybox, width=30, show='•')
+if RUN['ai_provider'] != 'trained':
+  aiKeyEntry.insert(0, str(CAL.get(AI_KEY_SLOTS[RUN['ai_provider']], '')))
+aiKeyEntry.grid(row=2, column=0, columnspan=3, sticky='ew', pady=(6, 0))
+# Trained Model: the model file (from the Grip training window) instead of a model + key
+aiTrainedRow = ttk.Frame(_ai_keybox)
+aiTrainedRow.grid(row=1, column=0, columnspan=3, sticky='ew', pady=(6, 0))
+aiTrainedRow.grid_columnconfigure(0, weight=1)
+aiTrainedBox = ttk.Combobox(aiTrainedRow, state='readonly', width=26)
+aiTrainedBox.grid(row=0, column=0, sticky='ew')
+aiTrainedBox.bind('<<ComboboxSelected>>', lambda _e: ai_trained_chosen())
+ttk.Button(aiTrainedRow, text="Browse…", command=lambda: ai_trained_browse()).grid(row=0, column=1, padx=(4, 0))
+aiTrainedInfo = Label(aiTrainedRow, text="", wraplength=AI_RIGHT_W - 40, justify='left')
+aiTrainedInfo.grid(row=1, column=0, columnspan=2, sticky='w', pady=(4, 0))
+_ai_note(aiTrainedRow, "Your model from the Grip training window (Practice tab): train, Save, then "
+                       "choose the file here. Type \"pick up the …\" as with any AI. Only the grip is "
+                       "learned - it reads the command with programmed word matching and finds the "
+                       "part with a colour finder, so it needs no AI key or internet.", row=2, columnspan=2)
+_ai_droprow = ttk.Frame(aiTrainedRow)
+_ai_droprow.grid(row=3, column=0, columnspan=2, sticky='w', pady=(6, 0))
+Label(_ai_droprow, text="Drop height (mm above the table)").pack(side='left')
+aiDropHEntry = ttk.Entry(_ai_droprow, width=6, justify='center')
+aiDropHEntry.insert(0, str(CAL.get('AIdemoDropH', '250')))
+aiDropHEntry.pack(side='left', padx=(6, 0))
+aiDropHEntry.bind('<FocusOut>', lambda _e: ai_save_settings(quiet=True))
+_ai_note(aiTrainedRow, "Demo: \"pick up the red pen and drop it from high up\" (this height) or \"... from "
+                       "250 mm\" drops it over the look pose X/Y. Tick Repeat until stopped under the "
+                       "command box to keep picking and dropping it on its own.", row=4, columnspan=2)
+aiKeyStatus = Label(_ai_keybox, text="")
+aiKeyStatus.grid(row=3, column=0, sticky='w', pady=(4, 0))
+# how much the model deliberates: (agent reasoning, object-finder reasoning)
+AI_SPEEDS = {"Fast": ('low', 'low'), "Balanced": ('low', 'medium'), "Careful": ('medium', 'medium')}
+aiSpeedVar = tk.StringVar(value=str(CAL.get('AIspeed', 'Balanced')) if CAL.get('AIspeed') in AI_SPEEDS else 'Balanced')
+_ai_llm_rows = [aiModelBox, aiKeyEntry]           # hidden for Trained Model (no model / key / speed)
+_ai_llm_rows.append(Label(_ai_keybox, text="Speed"))
+_ai_llm_rows[-1].grid(row=4, column=0, sticky='w', pady=(6, 0))
+_ai_llm_rows.append(tk.OptionMenu(_ai_keybox, aiSpeedVar, *AI_SPEEDS.keys(),
+                                  command=lambda _v: ai_save_settings(quiet=True)))
+_ai_llm_rows[-1].grid(row=4, column=1, columnspan=2, sticky='ew', pady=(6, 0))
+_ai_llm_rows.append(_ai_note(_ai_keybox, "Fast: least thinking, quickest. Balanced: quick planning, careful object "
+                                         "finding. Careful: thinks more at every step (slowest).", row=5, columnspan=3))
+_ai_llm_rows.append(Label(_ai_keybox, text="Find objects with"))
+_ai_llm_rows[-1].grid(row=6, column=0, sticky='w', pady=(6, 0))
+_ai_loc_label = {v: k for k, v in AI_LOCATORS.items()}
+aiLocatorVar = tk.StringVar(value=_ai_loc_label.get(str(CAL.get('AIlocator', 'auto')), list(AI_LOCATORS)[0]))
+_ai_llm_rows.append(tk.OptionMenu(_ai_keybox, aiLocatorVar, *AI_LOCATORS.keys(),
+                                  command=lambda _v: ai_save_settings(quiet=True)))
+_ai_llm_rows[-1].grid(row=6, column=1, columnspan=2, sticky='ew', pady=(6, 0))
+_ai_llm_rows.append(_ai_note(_ai_keybox, "Gemini Robotics-ER is trained to point at objects precisely, so it finds "
+                                         "objects for every provider when a Google key is saved. Choose \"the same "
+                                         "model\" to keep everything with one provider - e.g. fully on this PC with a "
+                                         "local model (free and private, but less precise).", row=7, columnspan=3))
+aiLocalNote = _ai_note(_ai_keybox, "Local model: install Ollama (ollama.com), then in a command "
+                                   "window run  ollama pull qwen3-vl:8b . The box above holds the "
+                                   "server address (empty = http://localhost:11434). LM Studio: "
+                                   "http://localhost:1234/v1 . Needs a GPU with ~8 GB or more; "
+                                   "the model must support tools and images.", row=8, columnspan=3)
+if ar4_ai.PROVIDERS[RUN['ai_provider']].get('local'):
+  aiKeyEntry.config(show='')
+else:
+  aiLocalNote.grid_remove()
+# trained grips the AI may use: one tick box per model file (see _ai_skills_refresh)
+aiSkillsBox = ttk.Frame(_ai_keybox)
+aiSkillsBox.grid(row=9, column=0, columnspan=3, sticky='ew', pady=(8, 0))
+aiSkillsBox.grid_columnconfigure(0, weight=1)
+_ai_llm_rows.append(aiSkillsBox)
+RUN['ai_skill_vars'] = {}
+
+
+def _ai_trained_files():
+  """Model files in the policies folder, newest first: {shown name: path}."""
+  out = {}
+  try:
+    names = [f for f in os.listdir(GRIP_RL_DIR) if f.lower().endswith('.json')]
+    names.sort(key=lambda f: os.path.getmtime(os.path.join(GRIP_RL_DIR, f)), reverse=True)
+    out = {f: os.path.join(GRIP_RL_DIR, f) for f in names}
+  except OSError:
+    pass
+  cur = str(CAL.get('AItrainedFile') or '')
+  same = lambda a, b: os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+  if cur and os.path.isfile(cur) and not any(same(cur, p) for p in out.values()):
+    out[os.path.basename(cur)] = cur              # one chosen with Browse… from elsewhere
+  return out
+
+
+def _ai_trained_refresh():
+  """Fill the model-file list and the line that says what the chosen model holds."""
+  files = _ai_trained_files()
+  aiTrainedBox.config(values=list(files))
+  cur = str(CAL.get('AItrainedFile') or '')
+  shown = next((k for k, v in files.items() if os.path.abspath(v) == os.path.abspath(cur)), '') if cur else ''
+  aiTrainedBox.set(shown or ("choose a model file" if files else "no models yet - train one first"))
+  try:
+    txt = ar4_ai.trained_model_summary(ar4_ai.read_trained_model(cur)) if shown else ""
+  except ar4_ai.AIError as e:
+    txt = str(e)
+  aiTrainedInfo.config(text=txt)
+
+
+def ai_trained_chosen(path=None):
+  files = _ai_trained_files()
+  path = path or files.get(aiTrainedBox.get(), '')
+  if not path:
+    return
+  CAL['AItrainedFile'] = path
+  ai_save_settings(quiet=True)
+  _ai_trained_refresh()
+  ai_log('tool', f"Trained Model: {os.path.basename(path)}.")
+  if RUN.get('ai_practice') and RUN.get('vtk_running'):
+    ai_new_practice_set(_checked=True)            # its part on the virtual table
+
+
+def ai_trained_browse():
+  p = fd.askopenfilename(title="Choose your trained model", filetypes=[("Trained model", "*.json")],
+                         initialdir=GRIP_RL_DIR if os.path.isdir(GRIP_RL_DIR) else DIR)
+  if p:
+    ai_trained_chosen(p)
+
+
+def _ai_skill_names():
+  return [s for s in str(CAL.get('AIskills') or '').split(';') if s.strip()]
+
+
+def _ai_skill_paths():
+  """Model files ticked under 'Trained grips the AI can use' that still exist."""
+  return [os.path.join(GRIP_RL_DIR, f) for f in _ai_skill_names() if os.path.isfile(os.path.join(GRIP_RL_DIR, f))]
+
+
+def _ai_skills_toggled():
+  CAL['AIskills'] = ';'.join(f for f, v in RUN['ai_skill_vars'].items() if v.get())
+  save_calibration(CAL)
+  on = [f for f, v in RUN['ai_skill_vars'].items() if v.get()]
+  ai_log('tool', "Trained grips the AI can use: " + (", ".join(on) if on else "none") + ".")
+
+
+def _ai_skills_refresh():
+  """Rebuild the tick boxes: one per model file in the policies folder."""
+  for w in aiSkillsBox.winfo_children():
+    w.destroy()
+  Label(aiSkillsBox, text="Trained grips the AI can use", font=ui.F(10, 'bold')).grid(row=0, column=0, sticky='w')
+  ticked = set(_ai_skill_names())
+  RUN['ai_skill_vars'] = {}
+  home = os.path.normcase(os.path.abspath(GRIP_RL_DIR))
+  files = [f for f, p in _ai_trained_files().items()
+           if os.path.normcase(os.path.dirname(os.path.abspath(p))) == home]
+  for i, f in enumerate(files):
+    try:
+      d = ar4_ai.read_trained_model(os.path.join(GRIP_RL_DIR, f))
+      txt = f"{d.get('name', f)}  ({f}, held {float(d.get('virtual_success', 0)):.0%} in virtual tests)"
+    except ar4_ai.AIError:
+      continue
+    v = tk.IntVar(value=1 if f in ticked else 0)
+    RUN['ai_skill_vars'][f] = v
+    ttk.Checkbutton(aiSkillsBox, text=txt, variable=v, command=_ai_skills_toggled).grid(
+      row=1 + i, column=0, sticky='w')
+  if not RUN['ai_skill_vars']:
+    Label(aiSkillsBox, text="No trained models yet (Practice tab, Model Training).",
+          style="Muted.TLabel").grid(row=1, column=0, sticky='w')
+  _ai_note(aiSkillsBox, "Ticked grips are offered to the AI as a skill: it still reads your command, "
+                        "plans and finds the part, but picks that part with your learned grip "
+                        "(pick_trained) instead of its usual one.", row=50)
+
+
+def _ai_show_trained(on):
+  """Trained Model has a model file instead of a model, key, speed and object finder."""
+  for w in _ai_llm_rows:
+    w.grid() if not on else w.grid_remove()
+  if on:
+    aiTrainedRow.grid()
+    _ai_trained_refresh()
+  else:
+    aiTrainedRow.grid_remove()
+    _ai_skills_refresh()
+
+
+_ai_show_trained(RUN['ai_provider'] == 'trained')
+
+# -- memory: lessons + recent attempts, fed into every command (all providers)
+_ai_membox = LabelFrame(_ai_pg_ai, text="Memory", padding=8)
+_ai_membox.grid(row=1, column=0, sticky='ew', pady=(0, 6))
+_ai_membox.grid_columnconfigure(0, weight=1)
+aiMemStatus = Label(_ai_membox, text="")
+aiMemStatus.grid(row=0, column=0, sticky='w')
+ttk.Button(_ai_membox, text="Show", command=lambda: ai_show_memory()).grid(row=0, column=1, padx=(4, 0))
+ttk.Button(_ai_membox, text="Forget", command=lambda: ai_forget_memory()).grid(row=0, column=2, padx=(4, 0))
+
+# -- camera
+_ai_cambox = LabelFrame(_ai_pg_cam, text="Camera", padding=8)
+_ai_cambox.grid(row=0, column=0, sticky='ew', pady=(0, 6))
+_ai_cambox.grid_columnconfigure(1, weight=1)
+_ai_mode_label = {v: k for k, v in AI_CAM_MODES.items()}
+aiCamModeVar = tk.StringVar(value=_ai_mode_label[_ai_mode()])
+tk.OptionMenu(_ai_cambox, aiCamModeVar, *AI_CAM_MODES.keys(),
+              command=lambda _v: ai_save_settings(quiet=True)).grid(row=0, column=0, columnspan=4, sticky='ew')
+_ai_dev_choices = ["Vision tab camera"] + [c for c in camList if c != "Select a Camera"]
+aiCamDevVar = tk.StringVar(value=str(CAL.get('AIcamDevice', '')) or "Vision tab camera")
+Label(_ai_cambox, text="Device").grid(row=1, column=0, sticky='w', pady=(6, 0))
+tk.OptionMenu(_ai_cambox, aiCamDevVar, *_ai_dev_choices,
+              command=lambda _v: ai_save_settings(quiet=True)).grid(row=1, column=1, columnspan=3, sticky='ew', pady=(6, 0))
+
+
+def _ai_entry(parent, key, width=7):
+  e = ttk.Entry(parent, width=width)
+  e.insert(0, str(CAL.get(key, '')))
+  e.bind('<FocusOut>', lambda _e: ai_save_settings(quiet=True))
+  e.bind('<Return>', lambda _e: ai_save_settings(quiet=True))
+  return e
+
+
+Label(_ai_cambox, text="Field of view (horizontal deg)").grid(row=2, column=0, columnspan=3, sticky='w', pady=(6, 0))
+aiFovEntry = _ai_entry(_ai_cambox, 'AIcamFov')
+aiFovEntry.grid(row=2, column=3, sticky='e', pady=(6, 0))
+Label(_ai_cambox, text="Mount offset from TCP  X Y Z (mm)").grid(row=3, column=0, columnspan=4, sticky='w', pady=(6, 0))
+aiCamOffEntries = [_ai_entry(_ai_cambox, k) for k in ('AIcamOffX', 'AIcamOffY', 'AIcamOffZ')]
+for _i, _e in enumerate(aiCamOffEntries):
+  _e.grid(row=4, column=_i, sticky='w', padx=(0, 3))
+_ai_note(_ai_cambox, "In the tool (TCP) frame. Pointing down at the look pose, tool X points "
+                     "back toward the robot base and tool Z points down.", row=5)
+Label(_ai_cambox, text="Mount rotation  Rz Ry Rx (deg)").grid(row=6, column=0, columnspan=4, sticky='w', pady=(4, 0))
+aiCamRotEntries = [_ai_entry(_ai_cambox, k) for k in ('AIcamRotZ', 'AIcamRotY', 'AIcamRotX')]
+for _i, _e in enumerate(aiCamRotEntries):
+  _e.grid(row=7, column=_i, sticky='w', padx=(0, 3))
+_ai_note(_ai_cambox, "Relative to the tool (TCP) frame, not the table. Rz turns the picture about "
+                     "the lens axis: Rz -90 = bottom of the image toward the robot base, 90 = away "
+                     "from the base, 0 = robot's left, 180 = robot's right.", row=8)
+Label(_ai_cambox, text="Lens distortion k1").grid(row=9, column=0, columnspan=3, sticky='w', pady=(4, 0))
+aiK1Entry = _ai_entry(_ai_cambox, 'AIcamK1')
+aiK1Entry.grid(row=9, column=3, sticky='e', pady=(4, 0))
+_ai_note(_ai_cambox, "0 = none. Wide-angle lenses bend straight lines (negative k1). "
+                     "The calibration wizard measures it.", row=10)
+aiCamJ5Val = tk.IntVar(value=int(CAL.get('AIcamOnJ5', 1) or 0))
+ttk.Checkbutton(_ai_cambox, text="Camera is mounted on J5 (does not turn with J6)", variable=aiCamJ5Val,
+                command=lambda: ai_save_settings(quiet=True)).grid(row=11, column=0, columnspan=4, sticky='w', pady=(6, 0))
+_ai_note(_ai_cambox, "On: the camera's position is worked out from J1-J5 only, so it stays right when "
+                     "J6 turns the gripper (e.g. at a tool rack). Off: camera fixed to the gripper. "
+                     "Change it, then rerun the calibration wizard.", row=12)
+
+_ai_calbox = LabelFrame(_ai_pg_cam, text="Calibrate and test", padding=8)
+_ai_calbox.grid(row=1, column=0, sticky='ew', pady=(0, 6))
+_ai_calbox.grid_columnconfigure(0, weight=1)
+_ai_calbox.grid_columnconfigure(1, weight=1)
+ttk.Button(_ai_calbox, text="Camera calibration wizard…", command=lambda: ai_open_camcal()).grid(
+    row=0, column=0, columnspan=2, sticky='ew')
+ttk.Button(_ai_calbox, text="Test camera", command=lambda: ai_test_camera()).grid(
+    row=1, column=0, columnspan=2, sticky='ew', pady=(6, 0))
+
+# -- workspace
+_ai_wsbox = LabelFrame(_ai_pg_robot, text="Workspace", padding=8)
+_ai_wsbox.grid(row=0, column=0, sticky='ew', pady=(0, 6))
+for _r, (_lab, _key) in enumerate((("Table surface Z (mm)", 'AItableZ'),
+                                    ("Grip height above table", 'AIgraspH'),
+                                    ("Travel height above table", 'AIhoverH'),
+                                    ("Place height above table", 'AIplaceH'),
+                                    ("Drop height above table", 'AIdropH'))):
+  Label(_ai_wsbox, text=_lab).grid(row=_r, column=0, columnspan=3, sticky='w', pady=1)
+  globals()['aiWs_' + _key] = _ai_entry(_ai_wsbox, _key)
+  globals()['aiWs_' + _key].grid(row=_r, column=3, sticky='e', pady=1)
+_ai_note(_ai_wsbox, "Place = where the gripper lets go when setting a part on the table. Drop = "
+                    "where it lets go over a bowl, bin or other container: set it to clear the "
+                    "tallest one you use, plus how far a held part hangs below the jaws.", row=5)
+Label(_ai_wsbox, text="Look pose  X Y, height above table").grid(row=6, column=0, columnspan=4, sticky='w', pady=(6, 0))
+aiLookEntries = [_ai_entry(_ai_wsbox, k) for k in ('AIlookX', 'AIlookY', 'AIlookH')]
+for _i, _e in enumerate(aiLookEntries):
+  _e.grid(row=7, column=_i, sticky='w', padx=(0, 3))
+
+
+def ai_set_look_from_current():
+  pose = _tcp_pose_deg(RUN['VR_angles'])
+  vals = (pose[0], pose[1], pose[2] - _ai_f('AItableZ', 0.0))
+  for e, v in zip(aiLookEntries, vals):
+    e.delete(0, 'end')
+    e.insert(0, f"{v:.1f}")
+  ai_save_settings(quiet=True)
+  ai_log('tool', f"Look pose set to X {vals[0]:.0f} Y {vals[1]:.0f}, {vals[2]:.0f} mm above the table.")
+
+
+ttk.Button(_ai_wsbox, text="Look pose = current position", command=ai_set_look_from_current).grid(
+    row=8, column=0, columnspan=4, sticky='ew', pady=(6, 0))
+aiParkVal = tk.IntVar(value=int(CAL.get('AIpark', 1) or 0))
+ttk.Checkbutton(_ai_wsbox, text="After a pick / place task, go back to the look pose",
+                variable=aiParkVal, command=lambda: ai_save_settings(quiet=True)).grid(
+    row=12, column=0, columnspan=4, sticky='w', pady=(8, 0))
+for _r, (_lab, _key) in enumerate((("AI move speed (%)", 'AImoveSpeed'),
+                                    ("Park speed (%)", 'AIparkSpeed')), start=13):
+  Label(_ai_wsbox, text=_lab).grid(row=_r, column=0, columnspan=3, sticky='w', pady=1)
+  globals()['aiWs_' + _key] = _ai_entry(_ai_wsbox, _key)
+  globals()['aiWs_' + _key].grid(row=_r, column=3, sticky='e', pady=1)
+_ai_note(_ai_wsbox, "Speeds for the robot's own AI moves (percent of max). Acceleration, "
+                    "deceleration and ramp come from the Main tab.", row=15)
+
+
+def ai_set_down_from_current():
+  """Store the gripper's current tilt as the AI's 'straight down'. Only the tilt is kept: the
+  stored orientation is the calculated straight-down one tipped onto the current tool axis,
+  so yaw 0 (and the measured jaw angle offset) still mean the same thing."""
+  pose = _tcp_pose_deg(RUN['VR_angles'])
+  d = ar4_to_R(*pose[3:])[:, 2]                     # current tool axis in the world
+  a = AI_TOOL_DOWN[:, 2]                            # calculated straight down (0, 0, -1)
+  tilt = math.degrees(math.acos(max(-1.0, min(1.0, float(a @ d)))))
+  if tilt > 30.0:
+    messagebox.showwarning("Gripper down", f"The tool is {tilt:.0f}° from straight down. Jog it so "
+                           "the gripper points at the table (within 30°) and try again.")
+    return
+  axis = np.cross(a, d)
+  R0 = (_rot_axis(axis, math.radians(tilt)) if np.linalg.norm(axis) > 1e-9 else np.eye(3)) @ AI_TOOL_DOWN
+  vals = R_to_ar4(R0, ref=np.array(pose[3:]))
+  for k, v in zip(('AIorientRz', 'AIorientRy', 'AIorientRx'), vals):
+    CAL[k] = f"{v:.3f}"
+  ai_save_settings(quiet=True)
+  _ai_down_status()
+  ai_log('tool', f"Gripper 'straight down' set from the current pose ({tilt:.1f}° from the calculated one).")
+
+
+def ai_clear_down():
+  for k in ('AIorientRz', 'AIorientRy', 'AIorientRx'):
+    CAL[k] = ''
+  ai_save_settings(quiet=True)
+  _ai_down_status()
+  ai_log('tool', "Gripper 'straight down' reset to the calculated orientation.")
+
+
+def _ai_down_status():
+  vals = [_ai_f(k, None) for k in ('AIorientRz', 'AIorientRy', 'AIorientRx')]
+  if all(v is not None for v in vals):
+    tilt = math.degrees(math.acos(max(-1.0, min(1.0, float(AI_TOOL_DOWN[:, 2] @ ar4_to_R(*vals)[:, 2])))))
+    aiDownLab.config(text=f"Straight down: taught ({tilt:.1f}° from calculated)")
+  else:
+    aiDownLab.config(text="Straight down: calculated")
+
+
+aiDownLab = Label(_ai_wsbox, text="")
+aiDownLab.grid(row=9, column=0, columnspan=4, sticky='w', pady=(8, 0))
+_ai_downbtns = ttk.Frame(_ai_wsbox)
+_ai_downbtns.grid(row=10, column=0, columnspan=4, sticky='ew', pady=(2, 0))
+_ai_downbtns.grid_columnconfigure(0, weight=1)
+ttk.Button(_ai_downbtns, text="Gripper down = current tilt", command=ai_set_down_from_current).grid(
+    row=0, column=0, sticky='ew', padx=(0, 3))
+ttk.Button(_ai_downbtns, text="Reset", command=ai_clear_down).grid(row=0, column=1, sticky='ew')
+_ai_note(_ai_wsbox, "If the gripper is not square to the table when the AI moves, jog it until it "
+                    "is, then press this. The AI then uses that tilt for every move.", row=11)
+_ai_down_status()
+
+# -- gripper
+_ai_gripbox = LabelFrame(_ai_pg_robot, text="Gripper", padding=8)
+_ai_gripbox.grid(row=1, column=0, sticky='ew', pady=(0, 6))
+Label(_ai_gripbox, text="Jaw angle offset (deg)").grid(row=0, column=0, columnspan=3, sticky='w')
+aiGripYawEntry = _ai_entry(_ai_gripbox, 'AIgripYawOff')
+aiGripYawEntry.grid(row=0, column=3, sticky='e')
+_ai_note(_ai_gripbox, "Added to every grasp of a long part (pen, bar). Use 90 if the jaws close "
+                      "along the part instead of across it. The calibration wizard can measure it.", row=1)
+
+# how the AI operates the gripper: one frame of settings per type, only the chosen one shown
+_ai_grip_label = {v: k for k, v in AI_GRIP_TYPES.items()}
+aiGripTypeVar = tk.StringVar(value=_ai_grip_label[_ai_grip_type()])
+Label(_ai_gripbox, text="Gripper type").grid(row=2, column=0, columnspan=4, sticky='w', pady=(8, 0))
+tk.OptionMenu(_ai_gripbox, aiGripTypeVar, *AI_GRIP_TYPES.keys(),
+              command=lambda _v: (_ai_show_grip_fields(), ai_save_settings(quiet=True))).grid(
+    row=3, column=0, columnspan=4, sticky='ew')
+_ai_gripbox.grid_columnconfigure(0, weight=1)
+AI_GRIP_ENTRIES = {}             # CAL key -> entry, saved by ai_save_settings
+
+
+def _ai_grip_frame(rows, note):
+  """rows: [(label, CAL key)]. Returns the frame (gridded later by _ai_show_grip_fields)."""
+  f = ttk.Frame(_ai_gripbox)
+  f.grid_columnconfigure(0, weight=1)
+  for r, (lab, key) in enumerate(rows):
+    Label(f, text=lab).grid(row=r, column=0, sticky='w', pady=1)
+    AI_GRIP_ENTRIES[key] = _ai_entry(f, key)
+    AI_GRIP_ENTRIES[key].grid(row=r, column=1, sticky='e', pady=1)
+  _ai_note(f, note, row=len(rows), columnspan=2)
+  return f
+
+
+_ai_grip_frames = {
+    'servo': _ai_grip_frame(
+        [("Servo channel", 'AIgripServo'), ("Open angle (deg)", 'AIgripOpenPos'),
+         ("Close angle (deg)", 'AIgripClosePos')],
+        "Usually servo 0, open 45, close 0. The IO board limits servo 0 to 0-45 deg."),
+    'output': _ai_grip_frame(
+        [("Output pin", 'AIgripPin'), ("Output state to close (1 or 0)", 'AIgripCloseState')],
+        "Usually pin 8 on a Nano (Nano outputs 8-13, Mega 28-53). Open sets the opposite state."),
+    'modbus': _ai_grip_frame(
+        [("Slave ID", 'AIgripSlave'), ("Address", 'AIgripAddr'),
+         ("Value to open", 'AIgripOpenVal'), ("Value to close", 'AIgripCloseVal')],
+        "Written by the Teensy over its Modbus RS485 port. A coil takes 0 or 1; a register "
+        "takes whatever number the PLC expects."),
+}
+
+
+def _ai_show_grip_fields():
+  kind = AI_GRIP_TYPES.get(aiGripTypeVar.get(), 'servo')
+  show = 'modbus' if kind.startswith('mb_') else kind
+  for name, f in _ai_grip_frames.items():
+    if name == show:
+      f.grid(row=4, column=0, columnspan=4, sticky='ew', pady=(4, 0))
+    else:
+      f.grid_remove()
+
+
+_ai_show_grip_fields()
+Label(_ai_gripbox, text="Wait after open / close (s)").grid(row=5, column=0, columnspan=3, sticky='w', pady=(6, 0))
+AI_GRIP_ENTRIES['AIgripWait'] = _ai_entry(_ai_gripbox, 'AIgripWait')
+AI_GRIP_ENTRIES['AIgripWait'].grid(row=5, column=3, sticky='e', pady=(6, 0))
+_ai_note(_ai_gripbox, "How long the AI waits for the gripper to finish moving before the robot "
+                      "moves again.", row=6)
+
+
+def ai_test_gripper(action):
+  """Open/close buttons: try the gripper settings without asking the AI."""
+  ai_save_settings(quiet=True)
+
+  def worker():
+    try:
+      ai_log('tool', f"Gripper test: {ai_gripper(action)}.")
+    except Exception as e:
+      ai_log('err', f"Gripper test failed: {e}")
+
+  threading.Thread(target=worker, daemon=True).start()
+
+
+_ai_gripbtns = ttk.Frame(_ai_gripbox)
+_ai_gripbtns.grid(row=7, column=0, columnspan=4, sticky='ew', pady=(6, 0))
+_ai_gripbtns.grid_columnconfigure(0, weight=1)
+_ai_gripbtns.grid_columnconfigure(1, weight=1)
+ttk.Button(_ai_gripbtns, text="Test open", command=lambda: ai_test_gripper('open')).grid(
+    row=0, column=0, sticky='ew', padx=(0, 3))
+ttk.Button(_ai_gripbtns, text="Test close", command=lambda: ai_test_gripper('close')).grid(
+    row=0, column=1, sticky='ew')
+
+# -- test without hardware
+_ai_testbox = LabelFrame(_ai_pg_robot, text="Try it on the virtual robot", padding=8)
+_ai_testbox.grid(row=2, column=0, sticky='ew', pady=(0, 6))
+Label(_ai_testbox, text="Use the Practice tab: it opens the virtual robot, switches to the "
+                        "virtual camera and offline mode, and adds test objects and a box.",
+      wraplength=AI_RIGHT_W - 90, justify='left',
+      foreground=ui.C['muted']).grid(row=0, column=0, sticky='w')
+
+# -- voice: microphone, transcript check, spoken replies
+_ai_voicebox = LabelFrame(_ai_pg_voice, text="Voice", padding=8)
+_ai_voicebox.grid(row=0, column=0, sticky='ew', pady=(0, 6))
+_ai_voicebox.grid_columnconfigure(1, weight=1)
+AI_MIC_DEFAULT = "System default"
+aiMicVar = tk.StringVar(value=str(CAL.get('AImicDevice', '')) or AI_MIC_DEFAULT)
+Label(_ai_voicebox, text="Microphone").grid(row=0, column=0, sticky='w')
+aiMicMenu = tk.OptionMenu(_ai_voicebox, aiMicVar, AI_MIC_DEFAULT)
+aiMicMenu.grid(row=0, column=1, sticky='ew', padx=(6, 0))
+
+
+def ai_refresh_mics():
+  """Rebuild the microphone list (also picks up a mic plugged in after startup)."""
+  names = ar4_ai.Recorder.input_devices()
+  cur = aiMicVar.get()
+  menu = aiMicMenu['menu']
+  menu.delete(0, 'end')
+  for n in [AI_MIC_DEFAULT] + names + ([cur] if cur not in names and cur != AI_MIC_DEFAULT else []):
+    label = n if (n in names or n == AI_MIC_DEFAULT) else f"{n} (not connected)"
+    menu.add_command(label=label, command=lambda v=n: (aiMicVar.set(v), ai_save_settings(quiet=True)))
+
+
+aiMicMenu.bind('<Button-1>', lambda _e: ai_refresh_mics(), add='+')
+ai_refresh_mics()
+# wake phrase for live mode, right under the microphone
+Label(_ai_voicebox, text="Wake word").grid(row=1, column=0, sticky='w', pady=(6, 0))
+aiWakeEntry = ttk.Entry(_ai_voicebox)
+aiWakeEntry.insert(0, ar4_ai.normalize_wake(CAL.get('AIwakeWord', 'hey jarvis')) or "hey jarvis")
+aiWakeEntry.grid(row=1, column=1, sticky='ew', padx=(6, 0), pady=(6, 0))
+
+
+def _ai_wake_changed(_e=None):
+  new = ar4_ai.normalize_wake(aiWakeEntry.get())
+  if new == ar4_ai.normalize_wake(CAL.get('AIwakeWord', '')):
+    return
+  ai_save_settings(quiet=True)
+  _ai_live_restart()
+
+
+aiWakeEntry.bind('<Return>', _ai_wake_changed)
+aiWakeEntry.bind('<FocusOut>', _ai_wake_changed)
+aiVoiceConfirmVal = tk.IntVar(value=int(CAL.get('AIvoiceConfirm', 1) or 0))
+ttk.Checkbutton(_ai_voicebox, text="Let me check what it heard before sending", variable=aiVoiceConfirmVal,
+                command=lambda: ai_save_settings(quiet=True)).grid(row=2, column=0, columnspan=2, sticky='w', pady=(6, 0))
+aiSpeakVal = tk.IntVar(value=int(CAL.get('AIspeak', 0) or 0))
+ttk.Checkbutton(_ai_voicebox, text="Speak replies", variable=aiSpeakVal,
+                command=lambda: ai_save_settings(quiet=True)).grid(row=3, column=0, columnspan=2, sticky='w', pady=(4, 0))
+# which Windows voice says the replies (every installed voice, incl. ones added in Settings)
+AI_VOICE_DEFAULT = "Windows default"
+aiVoiceVar = tk.StringVar(value=str(CAL.get('AIvoice', '')) or AI_VOICE_DEFAULT)
+Label(_ai_voicebox, text="Voice").grid(row=4, column=0, sticky='w', pady=(4, 0))
+aiVoiceMenu = tk.OptionMenu(_ai_voicebox, aiVoiceVar, AI_VOICE_DEFAULT)
+aiVoiceMenu.grid(row=4, column=1, sticky='ew', padx=(6, 0), pady=(4, 0))
+
+
+def ai_refresh_voices():
+  """Rebuild the voice list (picks up voices installed while the program runs)."""
+  names = ar4_ai.windows_voices()
+  cur = aiVoiceVar.get()
+  menu = aiVoiceMenu['menu']
+  menu.delete(0, 'end')
+  for n in [AI_VOICE_DEFAULT] + names + ([cur] if cur not in names and cur != AI_VOICE_DEFAULT else []):
+    label = n if (n in names or n == AI_VOICE_DEFAULT) else f"{n} (not installed)"
+    menu.add_command(label=label, command=lambda v=n: (aiVoiceVar.set(v), ai_save_settings(quiet=True)))
+
+
+def ai_test_voice():
+  ai_save_settings(quiet=True)
+  ar4_ai.speak("Hello. This is how I will sound when I answer you.",
+               str(CAL.get('AIvoice', '')), int(_ai_f('AIvoiceRate', 0)))
+
+
+aiVoiceMenu.bind('<Button-1>', lambda _e: ai_refresh_voices(), add='+')
+ai_refresh_voices()
+_ai_voicerow = ttk.Frame(_ai_voicebox)
+_ai_voicerow.grid(row=5, column=0, columnspan=2, sticky='ew', pady=(4, 0))
+_ai_voicerow.grid_columnconfigure(1, weight=1)
+Label(_ai_voicerow, text="Speed (-10 to 10)").grid(row=0, column=0, sticky='w')
+aiVoiceRateEntry = _ai_entry(_ai_voicerow, 'AIvoiceRate', width=5)
+aiVoiceRateEntry.grid(row=0, column=1, sticky='w', padx=(6, 0))
+ttk.Button(_ai_voicerow, text="Test voice", command=ai_test_voice).grid(row=0, column=2, sticky='e')
+_ai_note(_ai_voicebox, "More voices: Windows Settings > Time & language > Speech > Add voices. "
+                       "They appear here after installing (click the list to refresh).", row=6, columnspan=2)
+_ai_note(_ai_voicebox, "Trained Model: your voice is turned into text on this PC (Vosk) - no internet "
+                       "or AI key needed. It listens only for the words the model knows (pick, drop, "
+                       "put back, numbers, colours, the part's name). Other brains send the recording "
+                       "to Gemini or OpenAI to type it out.", row=7, columnspan=2)
+
+# -- live mode: wake word, then the command runs with no button and no check
+_ai_livebox = LabelFrame(_ai_pg_voice, text="Live mode (hands-free)", padding=8)
+_ai_livebox.grid(row=1, column=0, sticky='ew', pady=(0, 6))
+_ai_livebox.grid_columnconfigure(1, weight=1)
+aiLiveVal = tk.IntVar(value=0)                       # never switched on by itself at startup
+ttk.Checkbutton(_ai_livebox, text="Listen for the wake word", variable=aiLiveVal,
+                command=lambda: ai_toggle_live()).grid(row=0, column=0, columnspan=2, sticky='w')
+Label(_ai_livebox, text="Trigger threshold (0.3-0.9)").grid(row=1, column=0, sticky='w', pady=(6, 0))
+aiWakeSensEntry = _ai_entry(_ai_livebox, 'AIwakeSens')
+aiWakeSensEntry.grid(row=1, column=1, sticky='e', pady=(6, 0))
+aiWakeSensEntry.bind('<Return>', lambda _e: (ai_save_settings(quiet=True), _ai_live_restart()), add='+')
+Label(_ai_livebox, text="Pause that ends a command (s)").grid(row=4, column=0, sticky='w', pady=(4, 0))
+aiWakePauseEntry = _ai_entry(_ai_livebox, 'AIwakePause')
+aiWakePauseEntry.grid(row=4, column=1, sticky='e', pady=(4, 0))
+aiWakePauseEntry.bind('<Return>', lambda _e: (ai_save_settings(quiet=True), _ai_live_restart()), add='+')
+_ai_note(_ai_livebox, "How long you can pause mid-sentence before it stops listening. Raise it "
+                      "(2-3) if it cuts you off; lower it for quicker replies.", row=5, columnspan=2)
+aiLiveLab = Label(_ai_livebox, text="Live mode: off", style="Muted.TLabel")
+aiLiveLab.grid(row=2, column=0, columnspan=2, sticky='w', pady=(6, 0))
+_ai_note(_ai_livebox, "Say the wake word, then the command: \"Hey Jarvis, pick up the blue pen\". "
+                      "It runs straight away, without the check above. Say the wake word while the "
+                      "robot is working to STOP it. Use two or three common words (\"hey robot\", "
+                      "\"okay max\"). Trigger threshold: higher = fewer false triggers but it "
+                      "must hear you more clearly (0.5 suits most rooms, 0.7 for a noisy shop). "
+                      "Nothing is sent to the AI until the wake word is heard.", row=3, columnspan=2)
+
+# -- tool stations: rack teaching, removal rules, tool list, hand-over pose
+_ai_pg_st = _ai_page("Stations")
+_ai_stbox = LabelFrame(_ai_pg_st, text="Station", padding=8)
+_ai_stbox.grid(row=0, column=0, sticky='ew', pady=(0, 6))
+_ai_stbox.grid_columnconfigure(0, weight=1)
+aiStVar = tk.StringVar(value=(AI_STATIONS.names() or [''])[0])
+aiStBox = ttk.Combobox(_ai_stbox, textvariable=aiStVar, state='readonly', width=18)
+aiStBox.grid(row=0, column=0, sticky='ew')
+aiStBox.bind('<<ComboboxSelected>>', lambda _e: _ai_st_refresh())
+
+
+def ai_st_new():
+  name = simpledialog.askstring("New station", "Name for the station (e.g. Tool rack):", parent=root)
+  if not name:
+    return
+  try:
+    s = AI_STATIONS.add(name)
+  except ValueError as e:
+    messagebox.showwarning("New station", str(e))
+    return
+  aiStVar.set(s['name'])
+  _ai_st_refresh()
+
+
+def ai_st_rename():
+  old = aiStVar.get()
+  if not AI_STATIONS.get(old):
+    return
+  name = simpledialog.askstring("Rename station", "New name:", initialvalue=old, parent=root)
+  if name and name.strip() != old:
+    AI_STATIONS.rename(old, name)
+    aiStVar.set(" ".join(name.split()))
+    _ai_st_refresh()
+
+
+def ai_st_delete():
+  name = aiStVar.get()
+  if not AI_STATIONS.get(name):
+    return
+  if messagebox.askyesno("Delete station", f"Delete station '{name}' with its rules and slot positions?\n\n"
+                         "Tools in the tool list stay (they lose their station)."):
+    AI_STATIONS.remove(name)
+    aiStVar.set((AI_STATIONS.names() or [''])[0])
+    _ai_st_refresh()
+
+
+_ai_stbtns = ttk.Frame(_ai_stbox)
+_ai_stbtns.grid(row=1, column=0, sticky='ew', pady=(4, 0))
+for _i, (_t, _c) in enumerate((("New…", ai_st_new), ("Rename…", ai_st_rename), ("Delete", ai_st_delete))):
+  _ai_stbtns.grid_columnconfigure(_i, weight=1)
+  ttk.Button(_ai_stbtns, text=_t, command=_c).grid(row=0, column=_i, sticky='ew', padx=(0 if _i == 0 else 3, 0))
+aiStStatus = Label(_ai_stbox, text="", justify='left', wraplength=AI_RIGHT_W - 90)
+aiStStatus.grid(row=2, column=0, sticky='w', pady=(6, 0))
+
+
+def _ai_st_current(warn=True):
+  s = AI_STATIONS.get(aiStVar.get()) if aiStVar.get() else None
+  if s is None and warn:
+    messagebox.showinfo("Stations", "Add a station first (New…).")
+  return s
+
+
+def ai_st_teach_face():
+  """Gripper touching the rack face, pointing into it: side, face position and the approach
+  orientation all come from this one pose."""
+  s = _ai_st_current()
+  if s is None:
+    return
+  pose = _tcp_pose_deg(RUN['VR_angles'])
+  z = ar4_to_R(*pose[3:])[:, 2]
+  side = max(ar4_stations.SIDES, key=lambda k: float(np.dot(z, ar4_stations.vec_into(k))))
+  ang = math.degrees(math.acos(max(-1.0, min(1.0, float(np.dot(z, ar4_stations.vec_into(side)))))))
+  if ang > 30.0:
+    messagebox.showwarning("Rack face", f"The gripper is {ang:.0f}° away from pointing level into a rack "
+                           "square to the robot. Jog it so it points straight into the rack face "
+                           "(within 30°) and try again.")
+    return
+  axis = ar4_stations.SIDES[side][0]
+  AI_STATIONS.update(s['name'], side=side, face=round(float(pose[axis]), 1),
+                     orient=[round(float(v), 3) for v in pose[3:]])
+  ai_log('tool', f"Station '{s['name']}': rack face taught - {ar4_stations.SIDE_LABELS[side]}, face at "
+                 f"{'XY'[axis]} {pose[axis]:.0f} mm ({ang:.1f}° from square).")
+  _ai_st_refresh()
+
+
+def ai_st_teach_photo():
+  s = _ai_st_current()
+  if s is None:
+    return
+  AI_STATIONS.update(s['name'], look_joints=[round(float(a), 3) for a in RUN['VR_angles'][:6]])
+  ai_log('tool', f"Station '{s['name']}': photo pose taught.")
+  _ai_st_refresh()
+
+
+ttk.Button(_ai_stbox, text="Rack face = gripper touching it now", command=ai_st_teach_face).grid(
+    row=3, column=0, sticky='ew', pady=(6, 0))
+_ai_note(_ai_stbox, "Jog the gripper level, pointing into the rack, jaws turned the way they close on a "
+                    "hanging tool, with the TCP (the grip point between the jaws) at the rack face. "
+                    "The side, face position and approach angle are all taken from this pose.", row=4, columnspan=1)
+ttk.Button(_ai_stbox, text="Photo pose = current position", command=ai_st_teach_photo).grid(
+    row=5, column=0, sticky='ew', pady=(6, 0))
+_ai_note(_ai_stbox, "Jog until the camera looks straight at the rack and sees all of it "
+                    "(about 250-400 mm away), then press this.", row=6, columnspan=1)
+AI_ST_ENDS = {"Position 1 is at the LEFT end": 'left', "Position 1 is at the RIGHT end": 'right'}
+AI_ST_ENDS_LABEL = {v: k for k, v in AI_ST_ENDS.items()}
+aiStEndVar = tk.StringVar(value=list(AI_ST_ENDS)[0])
+
+
+def ai_st_set_end(label):
+  s = _ai_st_current()
+  if s is not None:
+    AI_STATIONS.update(s['name'], slot1_end=AI_ST_ENDS.get(label, 'left'))
+    _ai_st_refresh()
+
+
+tk.OptionMenu(_ai_stbox, aiStEndVar, *AI_ST_ENDS, command=ai_st_set_end).grid(row=7, column=0, sticky='ew', pady=(6, 0))
+_ai_note(_ai_stbox, "As seen from the robot (= in the station photo). Say \"learn the rack\" with every "
+                    "tool hanging: the AI counts them from that end and records where each position is.",
+         row=8, columnspan=1)
+
+# rules: how tools come off this rack (the AI asks for them before its first fetch)
+_ai_rulebox = LabelFrame(_ai_pg_st, text="How tools come off", padding=8)
+_ai_rulebox.grid(row=1, column=0, sticky='ew', pady=(0, 6))
+_ai_rulebox.grid_columnconfigure(1, weight=1)
+AI_ST_RULE_ENTRIES = {}
+for _r, (_lab, _key, _w) in enumerate((("Approach from (mm out)", 'standoff_mm', 7),
+                                        ("Grip distance from face (mm)", 'grip_out_mm', 7),
+                                        ("Removal moves", 'removal', 18),
+                                        ("Speed near the rack (%)", 'speed', 7),
+                                        ("Grip angle trim (° CCW)", 'roll_trim', 7),
+                                        ("Notes for the AI", 'notes', 18))):
+  Label(_ai_rulebox, text=_lab).grid(row=_r, column=0, sticky='w', pady=1)
+  AI_ST_RULE_ENTRIES[_key] = ttk.Entry(_ai_rulebox, width=_w)
+  AI_ST_RULE_ENTRIES[_key].grid(row=_r, column=1, sticky='e' if _w < 10 else 'ew', pady=1, padx=(6, 0))
+aiStRulesLab = Label(_ai_rulebox, text="", style="Muted.TLabel")
+aiStRulesLab.grid(row=6, column=0, sticky='w', pady=(4, 0))
+
+
+def ai_st_save_rules():
+  s = _ai_st_current()
+  if s is None:
+    return
+  e = AI_ST_RULE_ENTRIES
+  try:
+    AI_STATIONS.set_rules(s['name'], standoff_mm=float(e['standoff_mm'].get()),
+                          grip_out_mm=float(e['grip_out_mm'].get()), removal=e['removal'].get(),
+                          speed=float(e['speed'].get()), notes=e['notes'].get(), confirmed=True,
+                          roll_trim=float(e['roll_trim'].get() or 0))
+  except ValueError as err:
+    messagebox.showwarning("Station rules", str(err))
+    return
+  ai_log('tool', f"Station '{s['name']}': rules saved.")
+  _ai_st_refresh()
+
+
+ttk.Button(_ai_rulebox, text="Save rules", command=ai_st_save_rules).grid(row=6, column=1, sticky='e', pady=(4, 0))
+_ai_note(_ai_rulebox, "Removal moves run after the gripper closes, starting at the grip point: 'out 80' "
+                      "for a magnet strip, 'up 15, out 80' for hooks or pegs (out, in, up, down, left, "
+                      "right; left/right as seen from the robot). Returning a tool runs them backwards. "
+                      "Grip angle trim: degrees counterclockwise as seen from the robot / in the station "
+                      "photo (negative = clockwise). Or just tell the AI: it asks before its first fetch.",
+         row=7, columnspan=2)
+
+# tool list
+_ai_toolbox = LabelFrame(_ai_pg_st, text="Tools", padding=8)
+_ai_toolbox.grid(row=2, column=0, sticky='ew', pady=(0, 6))
+_ai_toolbox.grid_columnconfigure(0, weight=1)
+AI_ST_COLS = (('name', "Tool", 92), ('tag', "Tag", 52), ('slot', "Slot", 34), ('where', "Where", 92))
+aiToolTree = ttk.Treeview(_ai_toolbox, columns=[c[0] for c in AI_ST_COLS], show='headings', height=10,
+                          selectmode='browse')
+for _c, _h, _w in AI_ST_COLS:
+  aiToolTree.heading(_c, text=_h)
+  aiToolTree.column(_c, width=_w, stretch=(_c in ('name', 'where')))
+aiToolTree.grid(row=0, column=0, sticky='ew')
+_ai_tool_sb = ttk.Scrollbar(_ai_toolbox, orient='vertical', command=aiToolTree.yview)
+_ai_tool_sb.grid(row=0, column=1, sticky='ns')
+aiToolTree.configure(yscrollcommand=_ai_tool_sb.set)
+aiToolTree.bind('<MouseWheel>', lambda e: (aiToolTree.yview_scroll(-1 if e.delta > 0 else 1, 'units'), 'break')[1])
+aiHoldLab = Label(_ai_toolbox, text="")
+aiHoldLab.grid(row=3, column=0, sticky='w', pady=(6, 0))
+
+
+def ai_clear_holding():
+  """The gripper is empty (the user took the tool out): clear the held-tool record."""
+  t = AI_STATIONS.holding
+  AI_STATIONS.set_holding('', 'in its slot')
+  ai_log('tool', f"Held-tool record cleared ({t} marked as in its slot)." if t else "Held-tool record cleared.")
+  _ai_st_refresh()
+
+
+ttk.Button(_ai_toolbox, text="Gripper is empty", command=ai_clear_holding).grid(row=3, column=0, columnspan=2,
+                                                                               sticky='e', pady=(6, 0))
+
+
+def _ai_tool_dialog(tool=None):
+  """Add / edit one row of the tool list."""
+  win = tk.Toplevel(root)
+  win.title("Edit tool" if tool else "Add tool")
+  win.transient(root)
+  win.resizable(False, False)
+  frm = ttk.Frame(win, padding=10)
+  frm.grid(row=0, column=0)
+  vals = tool or {'name': '', 'tag': '', 'station': aiStVar.get(), 'slot': ''}
+  ents = {}
+  for r, (k, lab) in enumerate((('name', "Tool (e.g. 10 mm wrench)"), ('tag', "Colour tag (e.g. red)"),
+                                ('station', "Station"), ('slot', "Slot / position"))):
+    Label(frm, text=lab).grid(row=r, column=0, sticky='w', pady=2)
+    if k == 'station':
+      ents[k] = ttk.Combobox(frm, values=AI_STATIONS.names(), width=20)
+    else:
+      ents[k] = ttk.Entry(frm, width=22)
+    ents[k].insert(0, str(vals.get(k) or ''))
+    ents[k].grid(row=r, column=1, pady=2, padx=(6, 0))
+
+  def ok():
+    name = ents['name'].get().strip()
+    try:
+      if tool and ar4_stations._norm(name) != ar4_stations._norm(tool['name']):
+        AI_STATIONS.remove_tool(tool['name'])        # renamed: replace the row
+      AI_STATIONS.set_tool(name, tag=ents['tag'].get(), station=ents['station'].get().strip(),
+                           slot=ents['slot'].get().strip(), replace=False,
+                           where=None if tool else 'in its slot')
+    except ValueError as e:
+      if 'already belongs' in str(e) and messagebox.askyesno("Tool list", f"{e}. Give the slot to the {name}?",
+                                                             parent=win):
+        AI_STATIONS.set_tool(name, tag=ents['tag'].get(), station=ents['station'].get().strip(),
+                             slot=ents['slot'].get().strip(), replace=True)
+      else:
+        messagebox.showwarning("Tool list", str(e), parent=win)
+        return
+    win.destroy()
+    _ai_st_refresh()
+
+  bf = ttk.Frame(frm)
+  bf.grid(row=4, column=0, columnspan=2, sticky='e', pady=(8, 0))
+  ttk.Button(bf, text="OK", command=ok).grid(row=0, column=0, padx=(0, 4))
+  ttk.Button(bf, text="Cancel", command=win.destroy).grid(row=0, column=1)
+  win.bind('<Return>', lambda _e: ok())
+  win.bind('<Escape>', lambda _e: win.destroy())
+  ents['name'].focus_set()
+
+
+def _ai_tool_selected():
+  sel = aiToolTree.selection()
+  return AI_STATIONS.tool(aiToolTree.set(sel[0], 'name')) if sel else None
+
+
+def ai_tool_delete():
+  t = _ai_tool_selected()
+  if t and messagebox.askyesno("Tool list", f"Remove the {t['name']} from the tool list?"):
+    AI_STATIONS.remove_tool(t['name'])
+    _ai_st_refresh()
+
+
+_ai_toolbtns = ttk.Frame(_ai_toolbox)
+_ai_toolbtns.grid(row=1, column=0, sticky='ew', pady=(4, 0))
+for _i, (_t, _c) in enumerate((("Add…", lambda: _ai_tool_dialog()),
+                               ("Edit…", lambda: _ai_tool_selected() and _ai_tool_dialog(_ai_tool_selected())),
+                               ("Delete", ai_tool_delete))):
+  _ai_toolbtns.grid_columnconfigure(_i, weight=1)
+  ttk.Button(_ai_toolbtns, text=_t, command=_c).grid(row=0, column=_i, sticky='ew', padx=(0 if _i == 0 else 3, 0))
+aiToolTree.bind('<Double-1>', lambda _e: _ai_tool_selected() and _ai_tool_dialog(_ai_tool_selected()))
+_ai_note(_ai_toolbox, "Or tell the AI: \"the red 10 mm wrench goes in position 1\". The AI finds a tool "
+                      "by its position on the rack and checks the tape colour. Positions are learned "
+                      "with \"learn the rack\" (Station box above).", row=2, columnspan=1)
+
+# hand-over pose
+_ai_hobox = LabelFrame(_ai_pg_st, text="Hand-over", padding=8)
+_ai_hobox.grid(row=3, column=0, sticky='ew', pady=(0, 6))
+_ai_hobox.grid_columnconfigure(0, weight=1)
+aiHoLab = Label(_ai_hobox, text="")
+aiHoLab.grid(row=0, column=0, columnspan=2, sticky='w')
+
+
+def ai_st_teach_handover():
+  AI_STATIONS.hand_over = [round(float(a), 3) for a in RUN['VR_angles'][:6]]
+  AI_STATIONS.save()
+  ai_log('tool', "Hand-over pose taught.")
+  _ai_st_refresh()
+
+
+def ai_st_clear_handover():
+  AI_STATIONS.hand_over = None
+  AI_STATIONS.save()
+  _ai_st_refresh()
+
+
+ttk.Button(_ai_hobox, text="Hand-over pose = current position", command=ai_st_teach_handover).grid(
+    row=1, column=0, sticky='ew', pady=(4, 0))
+ttk.Button(_ai_hobox, text="Clear", command=ai_st_clear_handover).grid(row=1, column=1, sticky='ew',
+                                                                        pady=(4, 0), padx=(3, 0))
+_ai_note(_ai_hobox, "Where the robot holds a fetched tool out to you (\"hand me the 10 mm wrench\"). "
+                    "Take it and say \"let go\" to open the gripper.", row=2, columnspan=2)
+
+RUN['ai_st_version'] = -1
+
+
+def _ai_st_refresh():
+  """Show the store on the page (Tk thread)."""
+  RUN['ai_st_version'] = AI_STATIONS.version
+  names = AI_STATIONS.names()
+  aiStBox.config(values=names)
+  if aiStVar.get() not in names:
+    aiStVar.set(names[0] if names else '')
+  s = AI_STATIONS.get(aiStVar.get()) if aiStVar.get() else None
+  if s is None:
+    aiStStatus.config(text="No station yet. Press New… to add your tool rack.")
+    aiStRulesLab.config(text="")
+    for e in AI_ST_RULE_ENTRIES.values():
+      e.delete(0, 'end')
+  else:
+    lines = []
+    if s.get('face') is not None and s.get('orient'):
+      axis = ar4_stations.SIDES[s['side']][0]
+      lines.append(f"Rack: {ar4_stations.SIDE_LABELS[s['side']]}, face at {'XY'[axis]} {float(s['face']):.0f} mm")
+    else:
+      lines.append("Rack face: not taught")
+    lines.append("Photo pose: taught" if s.get('look_joints') else "Photo pose: not taught")
+    if s['slots']:
+      lines.append("Known slots: " + ", ".join(sorted(s['slots'], key=lambda k: (len(k), k))))
+    aiStStatus.config(text="\n".join(lines))
+    r = s['rules']
+    focus = root.focus_get()
+    for k, e in AI_ST_RULE_ENTRIES.items():
+      if e is focus:
+        continue                                  # don't overwrite what the user is typing
+      v = r[k]
+      e.delete(0, 'end')
+      e.insert(0, ar4_stations.moves_text(v) if k == 'removal' else (f"{v:g}" if isinstance(v, float) else str(v)))
+    aiStRulesLab.config(text="Rules: confirmed" if r.get('confirmed') else
+                        "Rules: not confirmed (the AI will ask first)")
+  sel = aiToolTree.selection()
+  keep = aiToolTree.set(sel[0], 'name') if sel else None
+  aiToolTree.delete(*aiToolTree.get_children())
+  for t in AI_STATIONS.tools:
+    where = t.get('where', '')
+    if len(names) > 1 and t.get('station'):
+      where = f"{where} ({t['station']})"
+    iid = aiToolTree.insert('', 'end', values=(t['name'], t.get('tag', ''), t.get('slot', ''), where))
+    if keep and t['name'] == keep:
+      aiToolTree.selection_set(iid)
+  aiHoLab.config(text="Hand-over pose: taught" if AI_STATIONS.hand_over else "Hand-over pose: not taught")
+  aiHoldLab.config(text=f"Gripper holds: {AI_STATIONS.holding}" if AI_STATIONS.holding else "Gripper holds: nothing listed")
+  aiStEndVar.set(AI_ST_ENDS_LABEL.get((s or {}).get('slot1_end', 'left'), list(AI_ST_ENDS)[0]))
+
+
+def _ai_st_poll():
+  """The AI thread changes the store (tool list, slots, rules): redraw when it did."""
+  try:
+    if AI_STATIONS.version != RUN['ai_st_version']:
+      _ai_st_refresh()
+  except tk.TclError:
+    pass
+  root.after(500, _ai_st_poll)
+
+
+_ai_st_refresh()
+root.after(500, _ai_st_poll)
+root.after(500, _ai_practice_banner)
+
+# entry widget for each setting that "Reset to defaults" restores
+AI_SETTING_ENTRIES = {
+    'AIcamFov': aiFovEntry, 'AIcamOffX': aiCamOffEntries[0], 'AIcamOffY': aiCamOffEntries[1],
+    'AIcamOffZ': aiCamOffEntries[2], 'AIcamRotZ': aiCamRotEntries[0], 'AIcamRotY': aiCamRotEntries[1],
+    'AIcamRotX': aiCamRotEntries[2], 'AIcamK1': aiK1Entry, 'AItableZ': aiWs_AItableZ,
+    'AIgraspH': aiWs_AIgraspH, 'AIhoverH': aiWs_AIhoverH, 'AIplaceH': aiWs_AIplaceH,
+    'AIdropH': aiWs_AIdropH, 'AIlookX': aiLookEntries[0],
+    'AIlookY': aiLookEntries[1], 'AIlookH': aiLookEntries[2], 'AIgripYawOff': aiGripYawEntry,
+}
+
+
+def _ai_set_entry(key, value):
+  e = AI_SETTING_ENTRIES[key]
+  e.delete(0, 'end')
+  e.insert(0, str(value))
+
+
+def ai_reset_defaults():
+  if not messagebox.askyesno(
+      "Reset AI settings",
+      "Put the camera, workspace and gripper settings back to their defaults?\n\n"
+      "Your API keys, models, devices and the camera mode are kept."):
+    return
+  for k in AI_RESET_KEYS:
+    _ai_set_entry(k, AI_SETTING_KEYS[k])
+  ai_save_settings(quiet=True)
+  ai_log('tool', "Camera, workspace and gripper settings reset to defaults.")
+
+
+ttk.Button(_ai_right, text="Reset to defaults", command=ai_reset_defaults).grid(
+    row=1, column=0, sticky='ew', pady=(6, 0))
+
+
+def _ai_key_ok_text():
+  prov = RUN['ai_provider']
+  k = ar4_ai.clean_key(aiKeyEntry.get()) or ar4_ai._env_key(prov)
+  info = ar4_ai.PROVIDERS[prov]
+  if info.get('trained'):
+    f = str(CAL.get('AItrainedFile') or '')
+    return ((f"model: {os.path.basename(f)}", "OK.TLabel") if f and os.path.isfile(f) else
+            ("choose your model file", "Warn.TLabel"))
+  if info.get('local'):
+    return (f"server: {k or info['default_url']}", "OK.TLabel")
+  return ("key set ✓", "OK.TLabel") if k else (f"paste your key from {info['site']}", "Warn.TLabel")
+
+
+def _ai_show_provider(prov):
+  """Point the provider menu, model box and key box at another provider's settings."""
+  RUN['ai_provider'] = prov
+  info = ar4_ai.PROVIDERS[prov]
+  aiProviderVar.set(info['label'])
+  aiModelBox.config(values=info['models'])
+  aiModelBox.set(str(CAL.get(AI_MODEL_SLOTS[prov]) or info['default']))
+  aiKeyEntry.delete(0, 'end')
+  if not info.get('trained'):                     # (its "key" is the model file: not in this box)
+    aiKeyEntry.insert(0, str(CAL.get(AI_KEY_SLOTS[prov], '')))
+  _ai_show_trained(bool(info.get('trained')))
+  local = bool(info.get('local'))
+  aiKeyEntry.config(show='' if local else '•')    # a server address is not a secret
+  try:
+    aiLocalNote.grid() if local else aiLocalNote.grid_remove()
+  except NameError:
+    pass
+  if local:
+    _ai_fill_local_models()
+
+
+def _ai_fill_local_models():
+  """Ask the local server which models it has (own thread) and offer those in the model box."""
+  url = ar4_ai.clean_key(aiKeyEntry.get()) or ar4_ai.PROVIDERS['local']['default_url']
+
+  def work():
+    names = ar4_ai.local_models(url)
+
+    def show():
+      if RUN.get('ai_provider') != 'local':
+        return
+      if names:
+        aiModelBox.config(values=names)
+        ai_log('tool', f"Local server {url}: {len(names)} model(s) - " + ", ".join(names[:6]) +
+               ("…" if len(names) > 6 else ""))
+      else:
+        ai_log('err', f"No local model server answered at {url}. Start Ollama (or LM Studio), "
+                      "then pick Local model again.")
+    root.after(0, show)
+  threading.Thread(target=work, daemon=True).start()
+
+
+def ai_on_provider_change():
+  new = AI_PROVIDER_LABELS.get(aiProviderVar.get(), 'gemini')
+  if new == RUN['ai_provider']:
+    return
+  ai_save_settings(quiet=True)                       # keep the old provider's key/model
+  _ai_show_provider(new)
+  ai_save_settings(quiet=True)
+  info = ar4_ai.PROVIDERS[new]
+  if info.get('trained'):
+    f = str(CAL.get('AItrainedFile') or '')
+    ai_log('tool', f"Using Trained Model ({os.path.basename(f)})." if f else
+           "Using Trained Model: choose your model file (train and save one in the Grip "
+           "training window on the Practice tab).")
+    if f and RUN.get('ai_practice') and RUN.get('vtk_running'):
+      ai_new_practice_set(_checked=True)
+    return
+  ai_log('tool', f"Using {info['label']} ({aiModelBox.get()})." +
+         ("" if CAL.get(AI_KEY_SLOTS[new]) else f" Paste a key from {info['site']}."))
+
+
+def ai_save_settings(quiet=False):
+  prov = RUN['ai_provider']
+  if not ar4_ai.PROVIDERS[prov].get('trained'):    # Trained Model keeps its file in AItrainedFile
+    key = ar4_ai.clean_key(aiKeyEntry.get())
+    if key != aiKeyEntry.get():
+      aiKeyEntry.delete(0, 'end')
+      aiKeyEntry.insert(0, key)
+    owner = ar4_ai.detect_provider(key)
+    if owner and owner != prov:                      # e.g. an OpenAI key pasted under Gemini
+      CAL[AI_MODEL_SLOTS[prov]] = aiModelBox.get().strip() or ar4_ai.PROVIDERS[prov]['default']
+      CAL[AI_KEY_SLOTS[owner]] = key
+      _ai_show_provider(owner)
+      prov = owner
+      ai_log('tool', f"That key belongs to {ar4_ai.PROVIDERS[owner]['label']}: switched to it.")
+    CAL[AI_KEY_SLOTS[prov]] = key
+    CAL[AI_MODEL_SLOTS[prov]] = aiModelBox.get().strip() or ar4_ai.PROVIDERS[prov]['default']
+  CAL['AIprovider'] = prov
+  CAL['AIcamMode'] = AI_CAM_MODES.get(aiCamModeVar.get(), 'virtual')
+  dev = aiCamDevVar.get()
+  CAL['AIcamDevice'] = '' if dev == "Vision tab camera" else dev
+  for key_name, entry in (('AIcamFov', aiFovEntry),
+                          ('AIcamOffX', aiCamOffEntries[0]), ('AIcamOffY', aiCamOffEntries[1]),
+                          ('AIcamOffZ', aiCamOffEntries[2]),
+                          ('AIcamRotZ', aiCamRotEntries[0]), ('AIcamRotY', aiCamRotEntries[1]),
+                          ('AIcamRotX', aiCamRotEntries[2]),
+                          ('AItableZ', aiWs_AItableZ), ('AIgraspH', aiWs_AIgraspH),
+                          ('AIhoverH', aiWs_AIhoverH), ('AIplaceH', aiWs_AIplaceH),
+                          ('AIdropH', aiWs_AIdropH),
+                          ('AIlookX', aiLookEntries[0]), ('AIlookY', aiLookEntries[1]),
+                          ('AIlookH', aiLookEntries[2]),
+                          ('AIcamK1', aiK1Entry), ('AIgripYawOff', aiGripYawEntry),
+                          *AI_GRIP_ENTRIES.items()):
+    CAL[key_name] = entry.get().strip()
+  CAL['AIgripType'] = AI_GRIP_TYPES.get(aiGripTypeVar.get(), 'servo')
+  CAL['AIspeak'] = int(aiSpeakVal.get())
+  if 'aiVoiceVar' in globals():
+    v = aiVoiceVar.get()
+    CAL['AIvoice'] = '' if v == AI_VOICE_DEFAULT else v
+    try:
+      CAL['AIvoiceRate'] = str(max(-10, min(10, int(float(aiVoiceRateEntry.get() or 0)))))
+    except ValueError:
+      CAL['AIvoiceRate'] = '0'
+  mic = aiMicVar.get()
+  CAL['AImicDevice'] = '' if mic == AI_MIC_DEFAULT else mic
+  CAL['AIvoiceConfirm'] = int(aiVoiceConfirmVal.get())
+  CAL['AIwakeWord'] = ar4_ai.normalize_wake(aiWakeEntry.get()) or 'hey jarvis'
+  CAL['AIspeed'] = aiSpeedVar.get() if aiSpeedVar.get() in AI_SPEEDS else 'Balanced'
+  CAL['AIlocator'] = AI_LOCATORS.get(aiLocatorVar.get(), 'auto')
+  CAL['AIpark'] = int(aiParkVal.get())
+  CAL['AIcamOnJ5'] = int(aiCamJ5Val.get())
+  for _k in ('AImoveSpeed', 'AIparkSpeed'):
+    if ('aiWs_' + _k) in globals():
+      CAL[_k] = globals()['aiWs_' + _k].get().strip()
+  CAL['AIwakeSens'] = aiWakeSensEntry.get().strip()
+  CAL['AIwakePause'] = aiWakePauseEntry.get().strip()
+  CAL['AIrepeatPause'] = aiRepeatPauseEntry.get().strip() or '3'
+  CAL['AIrepeatFails'] = aiRepeatFailsEntry.get().strip() or '3'
+  CAL['AIdemoDropH'] = aiDropHEntry.get().strip() or '250'
+  save_calibration(CAL)
+  txt, style = _ai_key_ok_text()
+  aiKeyStatus.config(text=txt, style=style)
+  if not quiet:
+    ai_log('tool', "Settings saved.")
+
+
+def ai_paste_key():
+  try:
+    text = root.clipboard_get()
+  except Exception:
+    text = ''
+  key = ar4_ai.clean_key(text)
+  if not key:
+    ai_log('err', "The clipboard does not hold an API key.")
+    return
+  aiKeyEntry.delete(0, 'end')
+  aiKeyEntry.insert(0, key)
+  ai_save_settings(quiet=True)
+  ai_log('tool', "API key saved.")
+
+
+def ai_load_key_file():
+  fn = ask_open_file(title="File containing the API key",
+                     filetypes=(("Key / text files", "*.txt *.key *.env *.json"), ("All files", "*")))
+  if not fn:
+    return
+  key = ar4_ai.clean_key(fn)
+  if not key:
+    ai_log('err', "No API key found in that file.")
+    return
+  aiKeyEntry.delete(0, 'end')
+  aiKeyEntry.insert(0, key)
+  ai_save_settings(quiet=True)
+  ai_log('tool', "API key loaded from file and saved.")
+
+
+ttk.Button(_ai_keybox, text="Paste", command=ai_paste_key).grid(row=3, column=1, sticky='e', pady=(4, 0), padx=(4, 0))
+ttk.Button(_ai_keybox, text="From file…", command=ai_load_key_file).grid(row=3, column=2, sticky='e', pady=(4, 0), padx=(4, 0))
+aiKeyEntry.bind('<FocusOut>', lambda _e: ai_save_settings(quiet=True))
+aiKeyEntry.bind('<Return>', lambda _e: ai_save_settings(quiet=True))
+aiKeyEntry.bind('<<Paste>>', lambda _e: root.after(10, lambda: ai_save_settings(quiet=True)))
+
+
+def _ai_register_drop():
+  """Drag a key file (or the key text) onto the key box, when Tk has the tkdnd extension."""
+  try:
+    root.tk.call('package', 'require', 'tkdnd')
+  except tk.TclError:
+    return
+  try:
+    def on_drop(data):
+      key = ar4_ai.clean_key(root.tk.splitlist(data)[0] if data.startswith('{') else data)
+      if key:
+        aiKeyEntry.delete(0, 'end')
+        aiKeyEntry.insert(0, key)
+        ai_save_settings(quiet=True)
+        ai_log('tool', "API key dropped in and saved.")
+      return 'copy'
+    cmd = root.register(on_drop)
+    root.tk.call('tkdnd::drop_target', 'register', aiKeyEntry._w, ('DND_Files', 'DND_Text'))
+    root.tk.call('bind', aiKeyEntry._w, '<<Drop>>', cmd + ' %D')
+  except tk.TclError as e:
+    logger.debug(f"key drop target unavailable: {e}")
+
+
+_ai_register_drop()
+
+
+# -- preview of the last photo with what the AI found
+def _ai_show_preview():
+  """Draw the last photo as large as the camera view allows, keeping its shape."""
+  RUN['ai_preview_job'] = None
+  img = RUN.get('ai_preview_img')
+  if img is None:
+    return
+  try:
+    W, H = _ai_view.winfo_width(), _ai_view.winfo_height()
+  except tk.TclError:
+    return
+  if W < 50 or H < 50:                       # not laid out yet
+    W, H = 640, 480
+  h, w = img.shape[:2]
+  s = min(W / float(w), H / float(h))
+  size = (max(1, int(w * s)), max(1, int(h * s)))
+  small = cv2.resize(img, size, interpolation=cv2.INTER_AREA if s < 1.0 else cv2.INTER_LINEAR)
+  photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB)))
+  aiPreview.configure(image=photo, text='')
+  aiPreview.image = photo
+
+
+def _ai_preview_resized():
+  """The camera view changed size: redraw the photo to fit (once the resizing settles)."""
+  if RUN.get('ai_preview_img') is None:
+    return
+  job = RUN.get('ai_preview_job')
+  if job is not None:
+    try:
+      root.after_cancel(job)
+    except tk.TclError:
+      pass
+  RUN['ai_preview_job'] = root.after(80, _ai_show_preview)
+
+
+def _ai_measure_part(img, u, v, r):
+  """Outline of the part around pixel (u, v) of a photo: separate it from the table by colour,
+  fit a rotated rectangle. Returns ((cx, cy), (long_px, short_px), long-axis angle deg,
+  corner points) in photo pixels, or None when it can't be measured cleanly (low contrast,
+  touching something, larger than the search area)."""
+  h, w = img.shape[:2]
+  x0, y0 = max(0, int(u - r)), max(0, int(v - r))
+  x1, y1 = min(w, int(u + r)), min(h, int(v + r))
+  if x1 - x0 < 20 or y1 - y0 < 20:
+    return None
+  crop = cv2.GaussianBlur(img[y0:y1, x0:x1], (5, 5), 0)
+  lab = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB).astype(np.float32)
+  border = np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]])
+  dist = np.linalg.norm(lab - np.median(border, axis=0), axis=2)   # difference from the table
+  d8 = np.clip(dist * 4.0, 0, 255).astype(np.uint8)
+  t, _ = cv2.threshold(d8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+  mask = (d8 > max(t, 60)).astype(np.uint8) * 255                 # at least ~15 Lab units
+  k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+  mask = cv2.morphologyEx(cv2.morphologyEx(mask, cv2.MORPH_OPEN, k), cv2.MORPH_CLOSE, k)
+  n, lbl, stats, cents = cv2.connectedComponentsWithStats(mask)
+  if n < 2:
+    return None
+  pu, pv = int(round(u - x0)), int(round(v - y0))
+  i = lbl[min(max(pv, 0), lbl.shape[0] - 1), min(max(pu, 0), lbl.shape[1] - 1)]
+  if i == 0:                                      # point just off the part: nearest blob
+    d = [math.hypot(cents[j][0] - pu, cents[j][1] - pv) if stats[j, cv2.CC_STAT_AREA] >= 30 else 1e9
+         for j in range(1, n)]
+    i = 1 + int(np.argmin(d))
+    if d[i - 1] > r * 0.5:
+      return None
+  if stats[i, cv2.CC_STAT_AREA] < 30:
+    return None
+  ys, xs = np.nonzero(lbl == i)
+  if xs.min() == 0 or ys.min() == 0 or xs.max() == lbl.shape[1] - 1 or ys.max() == lbl.shape[0] - 1:
+    return None                                   # runs off the search area: merged or too big
+  rect = cv2.minAreaRect(np.column_stack([xs, ys]).astype(np.float32))
+  (cx, cy), (rw, rh), ang = rect
+  if rw < rh:                                     # angle of the long side
+    rw, rh, ang = rh, rw, ang + 90.0
+  corners = cv2.boxPoints(rect) + np.array([x0, y0], np.float32)
+  return (cx + x0, cy + y0), (rw, rh), ang, corners
+
+
+def ai_refine_found(item):
+  """Bridge hook for find_objects: replace the model's rough point (and long axis) with the
+  part's measured centre and axis. Leaves the item alone when the outline can't be measured."""
+  img = RUN.get('ai_capture_bgr')
+  if img is None:
+    return False
+  h, w = img.shape[:2]
+  y, x = item['point']
+  u, v = x / 1000.0 * w, y / 1000.0 * h
+  box = item.get('box_2d')
+  size = max((box[3] - box[1]) / 1000.0 * w, (box[2] - box[0]) / 1000.0 * h) if box else 0.0
+  r = max(30.0, min(size * 1.2 + 25.0 if size else 0.07 * w, 0.25 * w))
+  m = _ai_measure_part(img, u, v, r)
+  if m is None:
+    return False
+  (cx, cy), (long_px, short_px), ang, corners = m
+  if math.hypot(cx - u, cy - v) > r * 0.6:
+    return False
+  # The outline must agree with what the model saw; otherwise it has merged the part with its
+  # neighbours or the background (light/chrome parts on a light rack) - keep the model's own
+  # point and axis then.
+  if box:
+    bw, bh = (box[3] - box[1]) / 1000.0 * w, (box[2] - box[0]) / 1000.0 * h
+    if not (box[1] / 1000.0 * w - 0.1 * bw <= cx <= box[3] / 1000.0 * w + 0.1 * bw and
+            box[0] / 1000.0 * h - 0.1 * bh <= cy <= box[2] / 1000.0 * h + 0.1 * bh):
+      return False                                # centre outside the model's box
+    if long_px > 1.35 * math.hypot(bw, bh) + 10 or short_px > 1.5 * min(bw, bh) + 10:
+      return False                                # much bigger than the part
+  if item.get('ends'):
+    # only part of the part outlined (a shiny handle blending into the table, while the
+    # bigger head stands out): its centre would sit toward that end - use the model's ends
+    (ya, xa), (yb, xb) = item['ends']
+    model_len = math.hypot((yb - ya) / 1000.0 * h, (xb - xa) / 1000.0 * w)
+    if model_len > 40 and long_px < 0.8 * model_len:
+      return False
+  if item.get('ends') and long_px > 1.15 * short_px:
+    (ya, xa), (yb, xb) = item['ends']
+    model_ang = math.degrees(math.atan2((yb - ya) / 1000.0 * h, (xb - xa) / 1000.0 * w))
+    diff = abs(((ang - model_ang) + 90.0) % 180.0 - 90.0)
+    if diff > 30.0:
+      return False                                # long axis disagrees with the model's
+  dx, dy = math.cos(math.radians(ang)) * long_px / 2.0, math.sin(math.radians(ang)) * long_px / 2.0
+  n = lambda px, py: [py / h * 1000.0, px / w * 1000.0]
+  item['point'] = n(cx, cy)
+  item['ends'] = [n(cx - dx, cy - dy), n(cx + dx, cy + dy)]
+  item['sym90'] = long_px < 1.15 * short_px     # square-ish: either pair of sides will do
+  item['outline'] = [n(px, py) for px, py in corners]
+  return True
+
+
+def ai_on_found(items):
+  img = RUN.get('ai_preview_img')
+  if img is None:
+    return
+  img = img.copy()
+  h, w = img.shape[:2]
+  for it in items:
+    y, x = it['point']
+    px, py = int(x / 1000.0 * w), int(y / 1000.0 * h)
+    if 'box_2d' in it:
+      y0, x0, y1, x1 = it['box_2d']
+      cv2.rectangle(img, (int(x0 / 1000 * w), int(y0 / 1000 * h)), (int(x1 / 1000 * w), int(y1 / 1000 * h)),
+                    (0, 200, 255), 2)
+    if 'outline' in it:                           # measured outline (OpenCV), green
+      pts = np.array([[int(px / 1000 * w), int(py / 1000 * h)] for py, px in it['outline']], np.int32)
+      cv2.polylines(img, [pts], True, (60, 220, 60), 2)
+    if 'ends' in it:
+      (ya, xa), (yb, xb) = it['ends']
+      cv2.line(img, (int(xa / 1000 * w), int(ya / 1000 * h)), (int(xb / 1000 * w), int(yb / 1000 * h)),
+               (255, 160, 0), 2)
+    cv2.drawMarker(img, (px, py), (0, 0, 255), cv2.MARKER_CROSS, 26, 3)
+    text = it['label'] + (f"  X{it['x_mm']:.0f} Y{it['y_mm']:.0f}" if 'x_mm' in it else '') + \
+        (f" Z{it['z_mm']:.0f}" if 'z_mm' in it else '') + (f"  slot {it['slot']}" if it.get('slot') else '')
+    cv2.putText(img, text, (px + 10, max(18, py - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4)
+    cv2.putText(img, text, (px + 10, max(18, py - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
+  RUN['ai_preview_img'] = img
+  root.after(0, _ai_show_preview)
+
+
+def ai_test_camera():
+  ai_save_settings(quiet=True)
+
+  def worker():
+    try:
+      _, w, h = ai_capture_image()
+      ai_log('tool', f"Camera OK ({w}x{h}, {_ai_mode()} mode).")
+    except Exception as e:
+      ai_log('err', f"Camera test failed: {e}")
+
+  threading.Thread(target=worker, daemon=True).start()
+
+
+# ---- camera calibration wizard ---------------------------------------------------------------
+# Works with any object: the user marks it in a photo (click, or let the AI find it), the
+# robot moves above where the current settings think it is, the user nudges the tool tip onto
+# it and records the point. 3+ points -> ar4_camcal.fit() solves FOV, mount rotation, mount
+# offset X/Y (and lens distortion with 6+ points). An optional second step measures the
+# gripper jaw offset on a long part.
+def _ai_cam_params():
+  return {'fov': _ai_f('AIcamFov', 60.0), 'rz': _ai_f('AIcamRotZ'), 'ry': _ai_f('AIcamRotY'),
+          'rx': _ai_f('AIcamRotX'), 'ox': _ai_f('AIcamOffX'), 'oy': _ai_f('AIcamOffY'),
+          'oz': _ai_f('AIcamOffZ'), 'k1': _ai_f('AIcamK1', 0.0)}
+
+
+class AICamCalWizard:
+  MAX_W, MAX_H = 720, 540
+
+  def __init__(self):
+    self.points = []          # dicts for ar4_camcal (u v w h tcp_W X Y)
+    self.photo = None         # {'img': BGR (scaled), 'cap': capture geometry, 'jpeg': bytes}
+    self.center = None        # (u, v) native pixels of the marked object
+    self.ends = []            # [(u, v), (u, v)] both ends of a long part
+    self.yaw = 0.0            # gripper yaw last commanded by the wizard
+    self.fit_result = None
+    self.busy = False
+    self.disp_s = 1.0
+
+    w = self.win = tk.Toplevel(root)
+    w.title("Camera calibration")
+    w.protocol("WM_DELETE_WINDOW", self.close)
+    w.grid_columnconfigure(0, weight=1)
+    w.grid_rowconfigure(0, weight=1)
+
+    left = ttk.Frame(w, padding=8)
+    left.grid(row=0, column=0, sticky='nsew')
+    # image pinned top-left with no border/padding, so click x/y are image pixels
+    self.img_label = tk.Label(left, text="Click 'Take photo' to start", width=80, height=24,
+                              cursor='crosshair', anchor='nw', bd=0, padx=0, pady=0,
+                              highlightthickness=0)
+    self.img_label.grid(row=0, column=0, sticky='nw')
+    self.img_label.bind('<Button-1>', self.on_click)
+    self.status = Label(left, text="", wraplength=self.MAX_W, justify='left')
+    self.status.grid(row=1, column=0, sticky='w', pady=(6, 0))
+
+    # instructions under the photo: step 1 and step 2 side by side
+    left.grid_rowconfigure(2, weight=1)
+    guide = LabelFrame(left, text="Instructions", padding=8)
+    guide.grid(row=2, column=0, sticky='sew', pady=(8, 0))
+    guide.grid_columnconfigure(0, weight=3, uniform='g')
+    guide.grid_columnconfigure(1, weight=2, uniform='g')
+    col_w = int(self.MAX_W * 0.58)
+    Label(guide, text="STEP 1 - Camera (5-8 points)", font=ui.F(10, 'bold')).grid(row=0, column=0, sticky='w')
+    Label(guide, wraplength=col_w, justify='left', text=(
+        "Use any small object (coin, eraser, bottle cap). Keep 'Click = center' selected. "
+        "For each point:\n"
+        "  a. Put the object in a new spot the camera can see.\n"
+        "  b. Take photo, then click its center (or let the AI find it).\n"
+        "  c. Move above it, Lower, then nudge until the tool tip is over its center.\n"
+        "  d. Record point.\n"
+        "Spread the points: the 4 corners, the middle and a few between. Then Fit "
+        "(tick lens distortion with 6+ points) and Apply."
+    )).grid(row=1, column=0, sticky='nw', padx=(0, 12))
+    Label(guide, text="STEP 2 - Jaw angle (once, after step 1)", font=ui.F(10, 'bold')).grid(
+        row=0, column=1, sticky='w')
+    Label(guide, wraplength=self.MAX_W - col_w - 30, justify='left', text=(
+        "Lay a pen on the table. Take photo, choose 'Click = both ends' and click both ends. "
+        "Move above it, Lower, then Turn until the jaws straddle the pen across its width "
+        "(use a 1-2 step). Record jaw angle.\n"
+        "Only redo this if the gripper changes."
+    )).grid(row=1, column=1, sticky='nw')
+
+    right = self._scroll_panel(w)
+    right.grid_columnconfigure(0, weight=1)
+    r = 0
+
+    box = LabelFrame(right, text="Mark the object", padding=6)
+    box.grid(row=r, column=0, sticky='ew', pady=(0, 0))
+    box.grid_columnconfigure(1, weight=1)
+    r += 1
+    ttk.Button(box, text="Take photo", command=self.take_photo).grid(row=0, column=0, columnspan=3, sticky='ew')
+    self.mark_mode = tk.StringVar(value='center')
+    ttk.Radiobutton(box, text="Click = center", variable=self.mark_mode, value='center').grid(
+        row=1, column=0, columnspan=2, sticky='w', pady=(4, 0))
+    ttk.Radiobutton(box, text="Click = both ends (jaw step)", variable=self.mark_mode, value='ends').grid(
+        row=1, column=2, sticky='w', pady=(4, 0))
+    Label(box, text="AI find:").grid(row=2, column=0, sticky='w', pady=(4, 0))
+    self.desc = ttk.Entry(box, width=16)
+    self.desc.insert(0, "the coin")
+    self.desc.grid(row=2, column=1, sticky='ew', pady=(4, 0), padx=(4, 4))
+    ttk.Button(box, text="Find", command=self.ai_find).grid(row=2, column=2, sticky='ew', pady=(4, 0))
+
+    box = LabelFrame(right, text="Move the tool tip onto it", padding=6)
+    box.grid(row=r, column=0, sticky='ew', pady=(6, 0))
+    r += 1
+    for c in range(4):
+      box.grid_columnconfigure(c, weight=1)
+    ttk.Button(box, text="Move above it", command=self.move_above).grid(row=0, column=0, columnspan=2, sticky='ew')
+    ttk.Button(box, text="Lower to grip height", command=self.lower).grid(row=0, column=2, columnspan=2, sticky='ew', padx=(4, 0))
+    Label(box, text="Nudge (mm / deg)").grid(row=1, column=0, columnspan=2, sticky='w', pady=(4, 0))
+    self.step = ttk.Combobox(box, width=5, values=("1", "2", "5", "10", "20"), state='readonly')
+    self.step.set("5")
+    self.step.grid(row=1, column=2, columnspan=2, sticky='e', pady=(4, 0))
+    for i, (txt, d) in enumerate((("X−", (-1, 0, 0, 0)), ("X+", (1, 0, 0, 0)), ("Y−", (0, -1, 0, 0)),
+                                  ("Y+", (0, 1, 0, 0)), ("Z−", (0, 0, -1, 0)), ("Z+", (0, 0, 1, 0)),
+                                  ("Turn −", (0, 0, 0, -1)), ("Turn +", (0, 0, 0, 1)))):
+      ttk.Button(box, text=txt, width=6, command=lambda d=d: self.nudge(*d)).grid(
+          row=2 + i // 4, column=i % 4, sticky='ew', padx=1, pady=1)
+    self.pose_lab = Label(box, text="", style="Muted.TLabel")
+    self.pose_lab.grid(row=4, column=0, columnspan=4, sticky='w')
+
+    box = LabelFrame(right, text="Record", padding=6)
+    box.grid(row=r, column=0, sticky='ew', pady=(6, 0))
+    r += 1
+    box.grid_columnconfigure(0, weight=1)
+    box.grid_columnconfigure(1, weight=1)
+    ttk.Button(box, text="Record point", command=self.record_point).grid(row=0, column=0, sticky='ew')
+    ttk.Button(box, text="Record jaw angle", command=self.record_jaw).grid(row=0, column=1, sticky='ew', padx=(4, 0))
+    self.tree = ttk.Treeview(box, columns=('x', 'y', 'before', 'after'), show='headings', height=6)
+    for col, txt, wd in (('x', "Robot X", 70), ('y', "Robot Y", 70), ('before', "Error now", 75),
+                         ('after', "After fit", 75)):
+      self.tree.heading(col, text=txt)
+      self.tree.column(col, width=wd, anchor='e')
+    self.tree.grid(row=1, column=0, columnspan=2, sticky='ew', pady=(4, 0))
+    ttk.Button(box, text="Delete selected", command=self.delete_point).grid(row=2, column=0, sticky='ew', pady=(4, 0))
+    ttk.Button(box, text="Clear all", command=self.clear_points).grid(row=2, column=1, sticky='ew', pady=(4, 0), padx=(4, 0))
+
+    box = LabelFrame(right, text="Fit", padding=6)
+    box.grid(row=r, column=0, sticky='ew', pady=(6, 0))
+    r += 1
+    box.grid_columnconfigure(0, weight=1)
+    box.grid_columnconfigure(1, weight=1)
+    self.fit_k1 = tk.IntVar(value=0)
+    ttk.Checkbutton(box, text="Also fit lens distortion (6+ points)", variable=self.fit_k1).grid(
+        row=0, column=0, columnspan=2, sticky='w')
+    ttk.Button(box, text="Fit", command=self.do_fit).grid(row=1, column=0, sticky='ew', pady=(4, 0))
+    self.apply_btn = ttk.Button(box, text="Apply to settings", command=self.apply, state='disabled')
+    self.apply_btn.grid(row=1, column=1, sticky='ew', pady=(4, 0), padx=(4, 0))
+    self.result = Label(box, text="", wraplength=330, justify='left')
+    self.result.grid(row=2, column=0, columnspan=2, sticky='w', pady=(4, 0))
+    ttk.Button(right, text="Close", command=self.close).grid(row=r, column=0, sticky='ew', pady=(8, 0))
+
+    if _ai_mode() == 'fixed':
+      self.say("This wizard is for a robot-mounted camera. A fixed camera uses the Vision tab calibration.")
+    elif _ai_mode() == 'virtual':
+      self.say("Virtual camera mode: the virtual camera is already exact, so use this to practise. "
+               "Switch the camera mode to 'Camera on the robot' to calibrate a real camera.")
+    else:
+      self.say("Step 1: put a small object on the table and click Take photo.")
+    self._update_pose()
+    self._fit_to_screen()
+
+  # -- layout -------------------------------------------------------------------------------
+  def _scroll_panel(self, parent):
+    """Right-hand control column inside a vertically scrolling canvas. Returns the inner frame."""
+    outer = ttk.Frame(parent, padding=(0, 8, 0, 8))
+    outer.grid(row=0, column=1, sticky='ns')
+    outer.grid_rowconfigure(0, weight=1)
+    try:
+      bg = ttk.Style().lookup('TFrame', 'background') or None
+    except tk.TclError:
+      bg = None
+    canvas = tk.Canvas(outer, highlightthickness=0, bd=0, **({'bg': bg} if bg else {}))
+    bar = ttk.Scrollbar(outer, orient='vertical', command=canvas.yview)
+    canvas.configure(yscrollcommand=bar.set)
+    canvas.grid(row=0, column=0, sticky='ns')
+    bar.grid(row=0, column=1, sticky='ns', padx=(2, 4))
+    inner = ttk.Frame(canvas, padding=(0, 0, 6, 0))
+    canvas.create_window((0, 0), window=inner, anchor='nw')
+
+    def on_resize(_e=None):
+      canvas.configure(scrollregion=canvas.bbox('all'), width=inner.winfo_reqwidth())
+
+    inner.bind('<Configure>', on_resize)
+    ui.wheel_scroll(canvas)                  # the wheel scrolls this column under the mouse
+    self._canvas = canvas
+    return inner
+
+  def _fit_to_screen(self):
+    """Open no taller than the screen; the control column scrolls for the rest."""
+    self.win.update_idletasks()
+    max_h = self.win.winfo_screenheight() - 100
+    req_w, req_h = self.win.winfo_reqwidth(), self.win.winfo_reqheight()
+    h = min(req_h, max_h)
+    self.win.geometry(f"{min(req_w, self.win.winfo_screenwidth() - 40)}x{h}")
+    self.win.minsize(min(req_w, 600), min(h, 400))
+
+  # -- helpers ------------------------------------------------------------------------------
+  def say(self, text, err=False):
+    self.status.config(text=text, style="Alarm.TLabel" if err else "TLabel")
+
+  def _update_pose(self):
+    if not self.win.winfo_exists():
+      return
+    p = _tcp_pose_deg(RUN['VR_angles'])
+    self.pose_lab.config(text=f"Tool tip  X {p[0]:.1f}  Y {p[1]:.1f}  Z {p[2]:.1f}   turn {self.yaw:.1f}°")
+    self.win.after(400, self._update_pose)
+
+  def _run(self, label, fn, done=None):
+    """Run fn on a worker thread (robot moves block); done(result) back on the Tk thread."""
+    if self.busy:
+      self.say("Still busy with the last step…")
+      return
+    self.busy = True
+    self.say(label + "…")
+
+    def worker():
+      try:
+        res = fn()
+        err = None
+      except Exception as e:
+        res, err = None, e
+      def finish():
+        self.busy = False
+        if err is not None:
+          self.say(f"{label} failed: {err}", err=True)
+        elif done:
+          done(res)
+      root.after(0, finish)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+  def _move(self, x, y, z, linear=False):
+    res = ai_move_to(x, y, z, self.yaw, None, None, None, linear, None)
+    if not res.get('ok', True):
+      raise RuntimeError(res.get('error', 'move failed'))
+    return res
+
+  def _map(self, uv, params=None):
+    """Native pixel of the current photo -> robot X/Y with the given (default: current) settings."""
+    cap = self.photo['cap']
+    p = params or _ai_cam_params()
+    if cap['mode'] == 'virtual':
+      p = dict(p, k1=0.0)
+    q = {'u': uv[0], 'v': uv[1], 'w': cap['w'], 'h': cap['h'], 'tcp_W': cap['tcp_W']}
+    return ar4_camcal.predict(q, p, _ai_heights()['table_z'])
+
+  def _part_axis(self):
+    (xa, ya), (xb, yb) = self._map(self.ends[0]), self._map(self.ends[1])
+    return math.degrees(math.atan2(yb - ya, xb - xa)), ((xa + xb) / 2.0, (ya + yb) / 2.0)
+
+  def _show(self):
+    if self.photo is None:
+      return
+    img = self.photo['img'].copy()
+    s = self.photo['cap']['scale']
+    if self.center:
+      cv2.drawMarker(img, (int(self.center[0] * s), int(self.center[1] * s)), (0, 0, 255),
+                     cv2.MARKER_CROSS, 28, 2)
+    for u, v in self.ends:
+      cv2.circle(img, (int(u * s), int(v * s)), 6, (0, 160, 255), 2)
+    if len(self.ends) == 2:
+      cv2.line(img, *[(int(u * s), int(v * s)) for u, v in self.ends], (0, 160, 255), 2)
+    h, w = img.shape[:2]
+    self.disp_s = min(self.MAX_W / float(w), self.MAX_H / float(h))
+    small = cv2.resize(img, (int(w * self.disp_s), int(h * self.disp_s)), interpolation=cv2.INTER_AREA)
+    photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB)))
+    self.img_label.config(image=photo, text='', width=small.shape[1], height=small.shape[0])
+    self.img_label.image = photo
+
+  def _refresh_tree(self):
+    self.tree.delete(*self.tree.get_children())
+    before = ar4_camcal.errors(self.points, _ai_cam_params(), _ai_heights()['table_z']) if self.points else []
+    after = self.fit_result['errors_after'] if self.fit_result and len(self.fit_result['errors_after']) == len(self.points) else []
+    for i, q in enumerate(self.points):
+      b = f"{before[i]:.1f} mm" if i < len(before) and math.isfinite(before[i]) else "-"
+      a = f"{after[i]:.1f} mm" if i < len(after) and math.isfinite(after[i]) else ""
+      self.tree.insert('', 'end', iid=str(i), values=(f"{q['X']:.1f}", f"{q['Y']:.1f}", b, a))
+
+  # -- steps --------------------------------------------------------------------------------
+  def take_photo(self):
+    ai_save_settings(quiet=True)
+
+    def work():
+      if _ai_mode() != 'fixed':
+        res = ai_go_look()
+        if not res.get('ok', True):
+          raise RuntimeError(res.get('error', 'could not reach the look pose'))
+      jpeg, _, _ = ai_capture_image()
+      return {'img': RUN['ai_preview_img'].copy(), 'cap': dict(RUN['ai_capture']), 'jpeg': jpeg}
+
+    def done(photo):
+      self.photo, self.center, self.ends, self.yaw = photo, None, [], 0.0
+      self._show()
+      self.say("Click the object's center in the photo (or type what it is and click Find).")
+
+    self._run("Taking photo", work, done)
+
+  def on_click(self, e):
+    if self.photo is None:
+      return
+    s = self.disp_s * self.photo['cap']['scale']
+    uv = (e.x / s, e.y / s)
+    if self.mark_mode.get() == 'center':
+      self.center = uv
+      msg = "Marked. Click Move above it."
+    else:
+      self.ends = (self.ends + [uv])[-2:]
+      msg = ("Now click the other end." if len(self.ends) == 1 else
+             "Both ends marked. Click Move above it: the gripper turns to the angle it would use.")
+    self._show()
+    self.say(msg)
+
+  def ai_find(self):
+    if self.photo is None:
+      self.say("Take a photo first.", err=True)
+      return
+    desc = self.desc.get().strip() or "the object"
+    prov = CAL['AIprovider']
+    if ar4_ai.PROVIDERS[prov].get('trained'):
+      self.say("AI find needs an AI model (Trained Model has none): click the object instead.", err=True)
+      return
+    key = (ar4_ai.clean_key(CAL.get(AI_KEY_SLOTS[prov], '')) or ar4_ai._env_key(prov)
+           or ar4_ai.PROVIDERS[prov].get('default_url', ''))
+    if not key:
+      self.say("Add an AI key on the AI page first, or click the object instead.", err=True)
+      return
+    model = str(CAL.get(AI_MODEL_SLOTS[prov]) or ar4_ai.PROVIDERS[prov]['default'])
+    jpeg = self.photo['jpeg']
+
+    def work():
+      return ar4_ai.locate_objects(key, model, jpeg, desc, ar4_ai.DEFAULT_THINKING, prov)
+
+    def done(items):
+      if not items:
+        self.say(f"The AI did not find '{desc}'. Click the object instead.", err=True)
+        return
+      cap = self.photo['cap']
+      it = items[0]
+      to_uv = lambda yx: (yx[1] / 1000.0 * cap['w'], yx[0] / 1000.0 * cap['h'])
+      self.center = to_uv(it['point'])
+      if 'ends' in it:
+        self.ends = [to_uv(it['ends'][0]), to_uv(it['ends'][1])]
+      self._show()
+      self.say(f"Found {it.get('label', desc)}. Check the marker is on it, then Move above it.")
+
+    self._run("Asking the AI", work, done)
+
+  def move_above(self):
+    if self.photo is None:
+      self.say("Take a photo first.", err=True)
+      return
+    if self.mark_mode.get() == 'ends' and len(self.ends) == 2:
+      axis, (x, y) = self._part_axis()
+      self.yaw = ar4_camcal.wrap90(axis + 90.0 + _ai_f('AIgripYawOff', 0.0))
+    elif self.center:
+      x, y = self._map(self.center)
+    else:
+      self.say("Mark the object in the photo first.", err=True)
+      return
+    hz = _ai_heights()['hover_z']
+    self._run("Moving above it", lambda: self._move(x, y, hz),
+              lambda _r: self.say("Above it at travel height. Click Lower to grip height, then nudge."))
+
+  def lower(self):
+    p = _tcp_pose_deg(RUN['VR_angles'])
+    z = _ai_heights()['pick_z']
+    self._run("Lowering", lambda: self._move(p[0], p[1], z, linear=True),
+              lambda _r: self.say("Nudge X/Y until the tool tip is right over the object's center, "
+                                  "then Record point."))
+
+  def nudge(self, dx, dy, dz, dyaw):
+    st = float(self.step.get())
+    p = _tcp_pose_deg(RUN['VR_angles'])
+    if dyaw:
+      self.yaw = ar4_camcal.wrap90(self.yaw + dyaw * st)
+    floor = _ai_heights()['floor_z']
+    z = max(floor, p[2] + dz * st)
+    self._run("Moving", lambda: self._move(p[0] + dx * st, p[1] + dy * st, z, linear=True),
+              lambda _r: self.say("Moved."))
+
+  def record_point(self):
+    if self.photo is None or self.center is None:
+      self.say("Take a photo and mark the object's center first.", err=True)
+      return
+    p = _tcp_pose_deg(RUN['VR_angles'])
+    cap = self.photo['cap']
+    self.points.append({'u': self.center[0], 'v': self.center[1], 'w': cap['w'], 'h': cap['h'],
+                        'tcp_W': np.array(cap['tcp_W'], float), 'X': p[0], 'Y': p[1]})
+    self.center = None
+    self._show()
+    self._refresh_tree()
+    n = len(self.points)
+    more = (f"Step 1: {5 - n} more to go. Move the object to a new spot (try the corners) and "
+            "take a new photo." if n < 5 else
+            "Step 1: you can Fit and Apply now (more points, especially near the edges, help). "
+            "Then do step 2.")
+    self.say(f"Point {n} recorded at X {p[0]:.1f} Y {p[1]:.1f}. {more}")
+
+  def record_jaw(self):
+    if self.photo is None or len(self.ends) != 2:
+      self.say("Step 2 (jaw angle): choose 'Click = both ends', click both ends of a pen, Move above "
+               "it, Lower, turn until the jaws straddle it, then Record jaw angle.", err=True)
+      return
+    axis, _ = self._part_axis()
+    off = round(ar4_camcal.jaw_offset(axis, self.yaw), 1)
+    _ai_set_entry('AIgripYawOff', off)
+    ai_save_settings(quiet=True)
+    self.say(f"Jaw angle offset set to {off}° (Robot page, Gripper). The AI adds it to every grasp of a long part.")
+    ai_log('tool', f"Gripper jaw angle offset set to {off}° by the calibration wizard.")
+
+  def delete_point(self):
+    sel = sorted((int(i) for i in self.tree.selection()), reverse=True)
+    for i in sel:
+      del self.points[i]
+    self.fit_result = None
+    self.apply_btn.config(state='disabled')
+    self._refresh_tree()
+
+  def clear_points(self):
+    if self.points and not messagebox.askyesno("Clear points", "Delete all recorded points?", parent=self.win):
+      return
+    self.points, self.fit_result = [], None
+    self.apply_btn.config(state='disabled')
+    self._refresh_tree()
+
+  def do_fit(self):
+    try:
+      res = ar4_camcal.fit(self.points, _ai_cam_params(), _ai_heights()['table_z'],
+                           fit_k1=bool(self.fit_k1.get()))
+    except ValueError as e:
+      self.say(str(e), err=True)
+      return
+    self.fit_result = res
+    p = res['params']
+    worst = max((e for e in res['errors_after'] if math.isfinite(e)), default=float('nan'))
+    txt = (f"Average error {res['rms_before']:.1f} mm now → {res['rms_after']:.1f} mm after the fit "
+           f"(worst point {worst:.1f} mm).\n"
+           f"FOV {p['fov']:.1f}°   Rz {p['rz']:.1f}°   offset X {p['ox']:.1f}  Y {p['oy']:.1f} mm"
+           + (f"   k1 {p['k1']:.3f}" if self.fit_k1.get() else ""))
+    if res['rms_after'] > 8.0:
+      txt += ("\nStill large: check the touched points (a mis-click or a nudge that missed), "
+              "delete bad ones and fit again.")
+    self.result.config(text=txt)
+    self.apply_btn.config(state='normal')
+    self._refresh_tree()
+
+  def apply(self):
+    if not self.fit_result:
+      return
+    p = self.fit_result['params']
+    _ai_set_entry('AIcamFov', round(p['fov'], 1))
+    _ai_set_entry('AIcamRotZ', round(p['rz'], 1))
+    _ai_set_entry('AIcamOffX', round(p['ox'], 1))
+    _ai_set_entry('AIcamOffY', round(p['oy'], 1))
+    if self.fit_k1.get():
+      _ai_set_entry('AIcamK1', round(p['k1'], 4))
+    ai_save_settings(quiet=True)
+    self.fit_result = None
+    self.apply_btn.config(state='disabled')
+    self._refresh_tree()          # "Error now" uses the new settings
+    self.say("Step 1 done: applied and saved ('Error now' uses the new settings). "
+             "Check it: take a photo, click the object, Move above it. Then do step 2 for the jaw angle.")
+    ai_log('tool', f"Camera calibration applied: FOV {p['fov']:.1f}, Rz {p['rz']:.1f}, "
+                   f"offset X {p['ox']:.1f} Y {p['oy']:.1f}" +
+                   (f", k1 {p['k1']:.3f}" if self.fit_k1.get() else "") + ".")
+
+  def close(self):
+    RUN['ai_camcal'] = None
+    self.win.destroy()
+
+
+def ai_open_camcal():
+  wiz = RUN.get('ai_camcal')
+  if wiz is not None and wiz.win.winfo_exists():
+    wiz.win.lift()
+    return
+  RUN['ai_camcal'] = AICamCalWizard()
+
+
+def ai_log(role, text):
+  AI_LOG_QUEUE.put((role, text))
+
+
+def _ai_drain_log():
+  try:
+    while True:
+      role, text = AI_LOG_QUEUE.get_nowait()
+      aiTranscript.config(state='normal')
+      prefix = {'user': "You: ", 'assistant': "Robot: ", 'tool': "  • ", 'err': "  ⚠ ",
+                'time': "  ⏱ "}.get(role, "")
+      aiTranscript.insert('end', prefix + text + "\n", role)
+      aiTranscript.see('end')
+      aiTranscript.config(state='disabled')
+  except _queue.Empty:
+    pass
+  root.after(120, _ai_drain_log)
+
+
+root.after(300, _ai_drain_log)
+
+AI_ASSISTANT = ar4_ai.Assistant(
+    bridge={'state': ai_get_state, 'go_look': ai_go_look, 'capture': ai_capture_image,
+            'point_to_robot': ai_point_to_robot, 'move_to': ai_move_to,
+            'gripper': ai_gripper_cmd, 'on_found': ai_on_found, 'log': ai_log,
+            'refine': ai_refine_found, 'pick': ai_pick, 'place': ai_place, 'park': ai_park,
+            'go_station': ai_go_station, 'photo_station': ai_photo_station,
+            'station_point': ai_station_point, 'fetch_tool': ai_fetch_tool,
+            'return_tool': ai_return_tool, 'hand_over': ai_hand_over,
+            'set_station_rules': ai_set_station_rules, 'set_tool': ai_set_tool,
+            'forget_tool': ai_forget_tool, 'survey_save': ai_survey_save,
+            'set_holding': ai_set_holding, 'adjust_grip_angle': ai_adjust_grip_angle,
+            'move_joints': ai_move_joints, 'list_programs': ai_list_programs,
+            'run_program': ai_run_program, 'calibrate': ai_calibrate,
+            'explain_point': ai_explain_point, 'preview_jpeg': ai_preview_jpeg,
+            'learned_pose': ai_learned_pose, 'skill_pose': ai_skill_pose, 'colour_find': ai_colour_find,
+            'colour_rule': ar4_rl.colour_rule},
+    get_config=lambda: {'provider': CAL['AIprovider'],
+                        'api_key': CAL.get(AI_KEY_SLOTS[CAL['AIprovider']], ''),
+                        'model': str(CAL.get(AI_MODEL_SLOTS[CAL['AIprovider']]) or
+                                     ar4_ai.PROVIDERS[CAL['AIprovider']]['default']),
+                        'speak': bool(CAL.get('AIspeak')),
+                        'voice': str(CAL.get('AIvoice', '')),
+                        'voice_rate': int(_ai_f('AIvoiceRate', 0)),
+                        'park_after': bool(int(CAL.get('AIpark', 1) or 0)),
+                        'thinking': AI_SPEEDS.get(CAL.get('AIspeed'), AI_SPEEDS['Balanced'])[0],
+                        'locator_thinking': AI_SPEEDS.get(CAL.get('AIspeed'), AI_SPEEDS['Balanced'])[1],
+                        'gemini_key': CAL.get('AIgeminiKey', ''),       # object finder (see ar4_ai)
+                        'gemini_model': str(CAL.get('AImodel') or ar4_ai.DEFAULT_MODEL),
+                        'locator': str(CAL.get('AIlocator', 'auto')),
+                        'grip_yaw_offset': _ai_f('AIgripYawOff', 0.0),
+                        'skills': _ai_skill_paths(),
+                        'drop': {'x': _ai_f('AIlookX', 300.0), 'y': _ai_f('AIlookY', 0.0),
+                                 'height': _ai_f('AIdemoDropH', 250.0)},
+                        'trace_dir': AI_TRACE_DIR if int(CAL.get('AItraceKeep', 1) or 0) else None})
+
+
+def _ai_memory_status():
+  m = AI_ASSISTANT.memory
+  aiMemStatus.config(text=f"{len(m.lessons)} lessons, {len(m.attempts)} attempts")
+
+
+# ---- AI thinking window (trace viewer) -------------------------------------------------------
+# Shows one command step by step: what was sent to the AI, each turn (its thought summary,
+# what it said, the tools it chose), each tool and what it returned, the vision model's raw
+# answer and the maths from image point to robot X/Y, photos, seconds and tokens. Reads
+# ar4_trace.Trace objects (live from AI_ASSISTANT, or saved runs from ai_traces/), so a run
+# can be replayed later without a robot.
+AI_TRACE_DIR = os.path.join(DIR, ar4_trace.TRACE_DIR_NAME)
+AI_TRACE_KINDS = {   # kind -> (marker, colour key)
+    'command': ("▶", 'accent'), 'request': ("⇢", 'muted'), 'model': ("◆", 'info'),
+    'tool': ("⚙", 'fg'), 'vision': ("◉", 'success'), 'error': ("⚠", 'danger'),
+    'reply': ("✔", 'accent'), 'lesson': ("✎", 'edited'), 'note': ("•", 'muted')}
+# "Decided by" badges: where each step's decision came from
+AI_TRACE_TAG_COLOURS = {'ai': '#7c3aed', 'learned': '#16a34a', 'programmed': '#475569'}
+AI_TRACE_TAG_ABOUT = {
+    'ai': "a big AI model decided this (billions of learned numbers, trained on huge amounts of text and images)",
+    'learned': "your trained model decided this: numbers it found itself by trial and error",
+    'programmed': "code a programmer wrote decided this: fixed rules that do the same thing every time"}
+
+
+class AITraceWindow:
+  IMG_W = 620
+
+  def __init__(self):
+    self.win = tk.Toplevel(root)
+    self.win.title("AI thinking - step by step")
+    self.win.geometry("1180x760")
+    self.win.configure(bg=ui.C['bg'])
+    self.win.protocol("WM_DELETE_WINDOW", self.close)
+    self.loaded = []                 # traces opened from disk
+    self.trace = None                # the one shown
+    self.shown_version = -1
+    self.photos = []                 # keep PhotoImages alive
+    self.replay_job = None
+
+    top = ttk.Frame(self.win, padding=(8, 8, 8, 4))
+    top.pack(fill='x')
+    ttk.Label(top, text="Run").pack(side='left')
+    self.runVar = tk.StringVar()
+    self.runBox = ttk.Combobox(top, textvariable=self.runVar, state='readonly', width=58)
+    self.runBox.pack(side='left', padx=(6, 8))
+    self.runBox.bind('<<ComboboxSelected>>', lambda e: self._pick_run())
+    self.followVar = tk.IntVar(value=1)
+    ttk.Checkbutton(top, text="Follow live", variable=self.followVar).pack(side='left')
+    self.replayBut = ttk.Button(top, text="▶ Replay", command=self.toggle_replay)
+    self.replayBut.pack(side='left', padx=(10, 0))
+    ttk.Button(top, text="Open…", command=self.open_run).pack(side='left', padx=(6, 0))
+    ttk.Button(top, text="Save copy…", command=self.save_copy).pack(side='left', padx=(6, 0))
+    ttk.Button(top, text="Folder", command=self.open_folder).pack(side='left', padx=(6, 0))
+    self.keepVar = tk.IntVar(value=int(CAL.get('AItraceKeep', 1) or 0))
+    ttk.Checkbutton(top, text=f"Keep every run (last {ar4_trace.KEEP_RUNS})", variable=self.keepVar,
+                    command=self._keep_changed).pack(side='right')
+
+    self.totals = ttk.Label(self.win, text="", padding=(10, 0, 10, 4), foreground=ui.C['muted'])
+    self.totals.pack(fill='x')
+
+    pane = ttk.PanedWindow(self.win, orient='horizontal')
+    pane.pack(fill='both', expand=True, padx=8, pady=(0, 8))
+    left = ttk.Frame(pane)
+    self.tree = ttk.Treeview(left, columns=('t', 'step', 'who', 's', 'tok'), show='headings',
+                             selectmode='browse')
+    for col, txt, w, anchor in (('t', "at s", 56, 'e'), ('step', "Step", 280, 'w'),
+                                ('who', "Decided by", 96, 'w'),
+                                ('s', "took", 56, 'e'), ('tok', "tokens", 80, 'e')):
+      self.tree.heading(col, text=txt)
+      self.tree.column(col, width=w, anchor=anchor, stretch=(col == 'step'))
+    for kind, (_m, ckey) in AI_TRACE_KINDS.items():
+      self.tree.tag_configure(kind, foreground=ui.C.get(ckey, ui.C['fg']))
+    sb = ttk.Scrollbar(left, command=self.tree.yview)
+    self.tree.configure(yscrollcommand=sb.set)
+    self.tree.pack(side='left', fill='both', expand=True)
+    sb.pack(side='right', fill='y')
+    self.tree.bind('<<TreeviewSelect>>', lambda e: self._show_selected())
+    pane.add(left, weight=1)
+
+    right = ttk.Frame(pane)
+    self.text = tk.Text(right, wrap='word', state='disabled', relief='flat', padx=12, pady=10,
+                        font=ui.F(10), bg=ui.C['surface'], fg=ui.C['fg'],
+                        insertbackground=ui.C['fg'])
+    tsb = ttk.Scrollbar(right, command=self.text.yview)
+    self.text.configure(yscrollcommand=tsb.set)
+    self.text.pack(side='left', fill='both', expand=True)
+    tsb.pack(side='right', fill='y')
+    self.text.tag_configure('title', font=ui.F(13, 'bold'), foreground=ui.C['accent'],
+                            spacing3=6)
+    self.text.tag_configure('meta', foreground=ui.C['muted'], spacing3=8)
+    self.text.tag_configure('h', font=ui.F(10, 'bold'), foreground=ui.C['info'],
+                            spacing1=10, spacing3=3)
+    self.text.tag_configure('body', font=('Consolas', 10), lmargin1=8, lmargin2=8)
+    self.text.tag_configure('cap', foreground=ui.C['muted'], spacing3=6)
+    for tag, col in AI_TRACE_TAG_COLOURS.items():   # "Decided by" badges
+      self.text.tag_configure('badge_' + tag, background=col, foreground='#ffffff',
+                              font=ui.F(9, 'bold'), spacing3=4)
+    self.text.tag_configure('badge_note', foreground=ui.C['muted'], spacing3=8)
+    pane.add(right, weight=2)
+
+    self._refresh_runs()
+    newest = self._runs()[:1]
+    if newest:
+      self.show(newest[0])
+    else:
+      self._write_empty()
+    self._poll()
+
+  # -- runs -----------------------------------------------------------------------------
+  def _runs(self):
+    """Live runs (newest first), then runs opened from disk."""
+    return list(reversed(AI_ASSISTANT.runs)) + self.loaded
+
+  def _refresh_runs(self):
+    runs = self._runs()
+    labels = [("● " if not r.finished else "") + r.label() +
+              ("  (saved)" if r in self.loaded else "") for r in runs]
+    self.runBox['values'] = labels
+    if self.trace in runs:
+      self.runBox.current(runs.index(self.trace))
+
+  def _pick_run(self):
+    i = self.runBox.current()
+    runs = self._runs()
+    if 0 <= i < len(runs):
+      self.followVar.set(0 if runs[i] is not AI_ASSISTANT.trace else self.followVar.get())
+      self.show(runs[i])
+
+  def show(self, trace):
+    self.stop_replay()
+    self.trace, self.shown_version = trace, -1
+    self.tree.delete(*self.tree.get_children())
+    self._sync_tree()
+    kids = self.tree.get_children()
+    if kids:
+      self.tree.selection_set(kids[0])
+      self.tree.see(kids[0])
+    self._refresh_runs()
+
+  def _sync_tree(self):
+    """Add the steps recorded since the last look (a live run grows while it is shown)."""
+    tr = self.trace
+    if tr is None or tr.version == self.shown_version:
+      return False
+    evs = tr.snapshot()
+    have = len(self.tree.get_children())
+    for e in evs[have:]:
+      mark = AI_TRACE_KINDS.get(e['kind'], ("•", 'fg'))[0]
+      tok = e.get('tokens') or {}
+      ntok = sum(tok.values())
+      self.tree.insert('', 'end', iid=str(e['i']), tags=(e['kind'],),
+                       values=(f"{e['t']:.1f}", f"{mark} {e['title']}",
+                               ar4_trace.TAGS.get(e.get('tag'), ""),
+                               f"{e['seconds']:.1f} s" if e.get('seconds') is not None else "",
+                               f"{ntok:,}" if ntok else ""))
+    self.shown_version = tr.version
+    T = tr.totals()
+    tok = T['tokens']
+    state = "running…" if not tr.finished else (tr.outcome or "done")
+    turns = "model turns" if tr.provider == ar4_ai.PROVIDERS['trained']['label'] else "AI turns"
+    self.totals.config(text=f"{tr.provider} / {tr.model}   ·   {T['model_turns']} {turns}, "
+                            f"{T['tools']} tool calls, {T['seconds']:.1f} s   ·   tokens: "
+                            f"{tok['in']:,} in, {tok['out']:,} out, {tok['thinking']:,} thinking   ·   {state}")
+    return len(evs) > have
+
+  def _poll(self):
+    try:
+      if not self.win.winfo_exists():
+        return
+      live = AI_ASSISTANT.trace
+      if self.followVar.get() and live is not None and live is not self.trace:
+        self.show(live)
+      elif self._sync_tree():
+        self._refresh_runs()
+        kids = self.tree.get_children()
+        if self.followVar.get() and kids and self.replay_job is None:
+          self.tree.selection_set(kids[-1])
+          self.tree.see(kids[-1])
+      elif self.trace is not None and self.trace.finished:
+        self._refresh_runs()
+    except tk.TclError:
+      return
+    self.win.after(400, self._poll)
+
+  # -- detail ---------------------------------------------------------------------------
+  def _write_empty(self):
+    self._begin()
+    self.text.insert('end', "No AI commands yet\n", 'title')
+    self.text.insert('end', "Send a command (or start Practice mode and try \"pick up the red pen\"). "
+                            "Each step the AI takes shows up on the left as it happens.", 'meta')
+    self.text.config(state='disabled')
+
+  def _begin(self):
+    self.text.config(state='normal')
+    self.text.delete('1.0', 'end')
+    self.photos = []
+
+  def _show_selected(self):
+    sel = self.tree.selection()
+    if not sel or self.trace is None:
+      return
+    i = int(sel[0])
+    ev = next((e for e in self.trace.snapshot() if e['i'] == i), None)
+    if ev is None:
+      return
+    self._begin()
+    self.text.insert('end', ev['title'] + "\n", 'title')
+    meta = [f"step {ev['i']}", f"at {ev['t']:.1f} s"]
+    if ev.get('seconds') is not None:
+      meta.append(f"took {ev['seconds']:.1f} s")
+    tok = ev.get('tokens') or {}
+    if tok:
+      meta.append("tokens " + ", ".join(f"{v:,} {k}" for k, v in tok.items()))
+    self.text.insert('end', "   ·   ".join(meta) + "\n", 'meta')
+    tag = ev.get('tag')
+    if tag in AI_TRACE_TAG_COLOURS:
+      self.text.insert('end', f"  {ar4_trace.TAGS[tag].upper()}  ", 'badge_' + tag)
+      self.text.insert('end', "   " + AI_TRACE_TAG_ABOUT[tag] + "\n", 'badge_note')
+    for im in ev.get('images', []):
+      try:
+        arr = cv2.imdecode(np.frombuffer(im['jpeg'], np.uint8), cv2.IMREAD_COLOR)
+        h, w = arr.shape[:2]
+        s = min(1.0, self.IMG_W / float(w))
+        small = cv2.resize(arr, (int(w * s), int(h * s)), interpolation=cv2.INTER_AREA)
+        ph = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB)))
+        self.photos.append(ph)
+        self.text.image_create('end', image=ph)
+        self.text.insert('end', "\n" + (im.get('caption') or '') + "\n", 'cap')
+      except Exception:
+        pass
+    for head, body in ev.get('sections', []):
+      self.text.insert('end', head + "\n", 'h')
+      self.text.insert('end', body.rstrip() + "\n", 'body')
+    self.text.config(state='disabled')
+    self.text.yview_moveto(0)
+
+  # -- replay ---------------------------------------------------------------------------
+  def toggle_replay(self):
+    if self.replay_job is not None:
+      self.stop_replay()
+      return
+    kids = self.tree.get_children()
+    if not kids:
+      return
+    self.followVar.set(0)
+    self.replayBut.config(text="◼ Stop replay")
+    self._replay_step(list(kids), 0)
+
+  def _replay_step(self, kids, n):
+    if n >= len(kids):
+      self.stop_replay()
+      return
+    self.tree.selection_set(kids[n])
+    self.tree.see(kids[n])
+    ev = self.trace.snapshot()[n] if self.trace else {}
+    pause = 2500 if ev.get('images') or ev.get('kind') in ('model', 'vision') else 1500
+    self.replay_job = self.win.after(pause, lambda: self._replay_step(kids, n + 1))
+
+  def stop_replay(self):
+    if self.replay_job is not None:
+      try:
+        self.win.after_cancel(self.replay_job)
+      except tk.TclError:
+        pass
+      self.replay_job = None
+    try:
+      self.replayBut.config(text="▶ Replay")
+    except tk.TclError:
+      pass
+
+  # -- files ----------------------------------------------------------------------------
+  def open_run(self):
+    os.makedirs(AI_TRACE_DIR, exist_ok=True)
+    path = ask_open_file(title="Open an AI trace", initialdir=AI_TRACE_DIR,
+                         filetypes=[("AI trace", "trace.json"), ("All files", "*.*")])
+    if not path:
+      return
+    try:
+      tr = ar4_trace.Trace.load(path)
+    except Exception as e:
+      messagebox.showerror("AI trace", f"Could not open that trace:\n{e}", parent=self.win)
+      return
+    self.loaded.insert(0, tr)
+    self.followVar.set(0)
+    self.show(tr)
+
+  def save_copy(self):
+    if self.trace is None:
+      return
+    RUN['dialog_open'] = True
+    try:
+      folder = fd.askdirectory(parent=self.win, title="Save a copy of this run into…")
+    finally:
+      RUN['dialog_open'] = False
+    if not folder:
+      return
+    try:
+      out = self.trace.save(folder)
+      ai_log('tool', f"AI trace saved to {out}")
+    except Exception as e:
+      messagebox.showerror("AI trace", f"Could not save:\n{e}", parent=self.win)
+
+  def open_folder(self):
+    os.makedirs(AI_TRACE_DIR, exist_ok=True)
+    try:
+      if IS_WINDOWS:
+        os.startfile(AI_TRACE_DIR)
+      else:
+        subprocess.Popen(['xdg-open', AI_TRACE_DIR])
+    except Exception as e:
+      ai_log('err', f"Could not open {AI_TRACE_DIR}: {e}")
+
+  def _keep_changed(self):
+    CAL['AItraceKeep'] = int(self.keepVar.get())
+    save_calibration(CAL)
+
+  def close(self):
+    self.stop_replay()
+    RUN['ai_trace_win'] = None
+    self.win.destroy()
+
+
+def ai_show_trace():
+  w = RUN.get('ai_trace_win')
+  if w is not None:
+    try:
+      w.win.deiconify()
+      w.win.lift()
+      return
+    except tk.TclError:
+      pass
+  RUN['ai_trace_win'] = AITraceWindow()
+
+
+# ---- Grip training window: teach the robot to pick one part by trial and error ------------
+RL_SHAPES = {'Pen': 'pen', 'Wrench': 'wrench', 'Block': 'block', 'Ball': 'ball'}
+RL_STL = "Your own STL file…"
+RL_UNITS = {"mm": 1.0, "cm": 10.0, "inch": 25.4, "m": 1000.0}
+RL_WHERE = (("The camera finds it (anywhere on the table)", 'camera'),
+            ("I put it on the marked spot (no camera needed)", 'placed'))
+RL_COL = {'held': '#2e9e4f', 'slipped': '#e69a1c', 'missed': '#9aa0a6', 'crash': '#d93a3a'}
+RL_PART_FILL, RL_PART_LINE = '#c7ccd4', '#69707a'
+RL_BEST = '#2563eb'                  # the best grip / learning curve (not a try colour)
+
+
+def _rl_outcome(h):
+  if h['held']:
+    return 'held'
+  f = h.get('fail')
+  return 'crash' if f in ar4_rl.CRASHES else ('missed' if f == 'nothing' else 'slipped')
+
+
+class GripTrainWindow:
+  TOP_H, SIDE_H, GRAPH_H = 300, 140, 190
+  WRAP = 340
+
+  def __init__(self):
+    self.win = tk.Toplevel(root)
+    self.win.title("Model Training - teach the robot to pick a part by trial and error")
+    self.win.geometry("1200x860")
+    self.win.configure(bg=ui.C['bg'])
+    self.win.protocol("WM_DELETE_WINDOW", self.close)
+    self.part = None
+    self.sil = None                  # silhouettes (top, side) of the part, in mm
+    self.trainer = None
+    self.learned = None              # {'grip', 'rate', 'method', 'tries', 'baseline'}
+    self.policy_path = None
+    self.results = []
+    self.pick = None                 # last pick (for Put it back)
+    self.busy = False
+    self.stl_path = None
+    self.auto_name = True
+    self.grip = _rl_gripper_settings()
+    self.rule = _rl_rule_settings()
+    self.rewards = _rl_reward_settings()
+    self.shown = None
+    self.logged = 0
+    RUN['rl_rules'] = self.rule
+
+    left = self._scroll_column(self.win)
+    right = ttk.Frame(self.win, padding=(0, 8, 8, 8))
+    right.pack(side='left', fill='both', expand=True)
+
+    # 1. the part
+    f1 = LabelFrame(left, text="1. The part", padding=8)
+    f1.pack(fill='x', pady=(0, 6))
+    f1.grid_columnconfigure(0, weight=1)
+    self.shapeVar = tk.StringVar(value='Pen')
+    tk.OptionMenu(f1, self.shapeVar, *RL_SHAPES, RL_STL,
+                  command=lambda _v: self._shape_changed()).grid(row=0, column=0, sticky='ew')
+    self.colourVar = tk.StringVar(value='red')
+    tk.OptionMenu(f1, self.colourVar, *AI_TEST_COLORS,
+                  command=lambda _v: self._name_default()).grid(row=0, column=1, sticky='ew', padx=(4, 0))
+    Label(f1, text="Name (what the camera looks for)").grid(row=1, column=0, columnspan=2, sticky='w', pady=(6, 0))
+    self.nameEntry = ttk.Entry(f1, width=34)
+    self.nameEntry.grid(row=2, column=0, columnspan=2, sticky='ew')
+    self.nameEntry.bind('<Key>', lambda _e: setattr(self, 'auto_name', False))
+    self.stlRow = ttk.Frame(f1)
+    self.stlRow.grid(row=3, column=0, columnspan=2, sticky='ew', pady=(6, 0))
+    ttk.Button(self.stlRow, text="Choose STL…", command=self.choose_stl).pack(side='left')
+    Label(self.stlRow, text=" units").pack(side='left')
+    self.unitVar = tk.StringVar(value='mm')
+    tk.OptionMenu(self.stlRow, self.unitVar, *RL_UNITS, command=lambda _v: self._load_part()).pack(side='left')
+    self.stlLab = Label(self.stlRow, text="", style="Muted.TLabel")
+    self.stlLab.pack(side='left', padx=(4, 0))
+    self.stlRow.grid_remove()
+    ttk.Button(f1, text="Lay it on its next side", command=self.flip).grid(
+        row=4, column=0, columnspan=2, sticky='ew', pady=(6, 0))
+    self.balBut = ttk.Button(f1, text="Reset balance point", command=lambda: self.set_balance(None))
+    self.balBut.grid(row=5, column=0, columnspan=2, sticky='ew', pady=(4, 0))
+    self.partLab = Label(f1, text="", wraplength=self.WRAP, justify='left')
+    self.partLab.grid(row=6, column=0, columnspan=2, sticky='w', pady=(4, 0))
+
+    # 2. where the real part will be
+    f2 = LabelFrame(left, text="2. Where will the real part be?", padding=8)
+    f2.pack(fill='x', pady=(0, 6))
+    self.whereVar = tk.StringVar(value='camera')
+    for i, (txt, val) in enumerate(RL_WHERE):
+      ttk.Radiobutton(f2, text=txt, value=val, variable=self.whereVar,
+                      command=self._where_changed).grid(row=i, column=0, columnspan=4, sticky='w')
+    Label(f2, text="Error ± (mm, °)").grid(row=2, column=0, sticky='w', pady=(6, 0))
+    self.posEntry = ttk.Entry(f2, width=5, justify='center')
+    self.posEntry.grid(row=2, column=1, padx=(4, 0), pady=(6, 0))
+    self.angEntry = ttk.Entry(f2, width=5, justify='center')
+    self.angEntry.grid(row=2, column=2, padx=(4, 0), pady=(6, 0))
+    self.whereNote = Label(f2, text="", style="Muted.TLabel", wraplength=self.WRAP, justify='left')
+    self.whereNote.grid(row=3, column=0, columnspan=4, sticky='w', pady=(4, 0))
+
+    # 3. practise
+    f3 = LabelFrame(left, text="3. Train model using virtual part", padding=8)
+    f3.pack(fill='x', pady=(0, 6))
+    f3.grid_columnconfigure(1, weight=1)
+    Label(f3, text="Method").grid(row=0, column=0, sticky='w')
+    self.methodVar = tk.StringVar(value=ar4_rl.CrossEntropy.name)
+    tk.OptionMenu(f3, self.methodVar, *ar4_rl.LEARNERS,
+                  command=lambda _v: self._method_note()).grid(row=0, column=1, columnspan=2, sticky='ew')
+    self.methodNote = Label(f3, text="", style="Muted.TLabel", wraplength=self.WRAP, justify='left')
+    self.methodNote.grid(row=1, column=0, columnspan=3, sticky='w', pady=(2, 4))
+    Label(f3, text="Tries").grid(row=2, column=0, sticky='w')
+    self.triesEntry = ttk.Entry(f3, width=7, justify='center')
+    self.triesEntry.insert(0, "400")
+    self.triesEntry.grid(row=2, column=1, sticky='w')
+    self.slowVar = tk.IntVar(value=0)
+    ttk.Checkbutton(f3, text="Slow motion", variable=self.slowVar,
+                    command=self._slow_changed).grid(row=2, column=2, sticky='e')
+    self.trainBut = ttk.Button(f3, text="▶ Train", command=self.train_toggle)
+    self.trainBut.grid(row=3, column=0, columnspan=2, sticky='ew', pady=(6, 0))
+    ttk.Button(f3, text="Rules and gripper…", command=self.edit_rules).grid(
+        row=3, column=2, sticky='ew', padx=(4, 0), pady=(6, 0))
+
+    # 4. use it
+    f4 = LabelFrame(left, text="4. Use what it learned", padding=8)
+    f4.pack(fill='x', pady=(0, 6))
+    for c in (0, 1):
+      f4.grid_columnconfigure(c, weight=1)
+    self.learnLab = Label(f4, text="Not trained yet.", wraplength=self.WRAP, justify='left')
+    self.learnLab.grid(row=0, column=0, columnspan=2, sticky='w')
+    self.saveBut = ttk.Button(f4, text="Save", command=self.save)
+    self.saveBut.grid(row=1, column=0, sticky='ew', padx=(0, 3), pady=(6, 0))
+    ttk.Button(f4, text="Load…", command=self.load).grid(row=1, column=1, sticky='ew', pady=(6, 0))
+    self.virtBut = ttk.Button(f4, text="Test on Virtual Robot", command=self.toggle_virtual)
+    self.virtBut.grid(row=2, column=0, columnspan=2, sticky='ew', pady=(6, 0))
+    self.pickBut = ttk.Button(f4, text="Pick it", command=self.pick_it)
+    self.pickBut.grid(row=3, column=0, sticky='ew', padx=(0, 3), pady=(4, 0))
+    self.backBut = ttk.Button(f4, text="Put it back", command=self.put_back)
+    self.backBut.grid(row=3, column=1, sticky='ew', pady=(4, 0))
+    ttk.Button(f4, text="Stop the robot", command=lambda: AI_ASSISTANT.stop()).grid(
+        row=5, column=0, columnspan=2, sticky='ew', pady=(4, 0))
+    self.targetLab = Label(f4, text="", font=ui.F(10, 'bold'), wraplength=self.WRAP, justify='left')
+    self.targetLab.grid(row=6, column=0, columnspan=2, sticky='w', pady=(6, 0))
+    self.resultLab = Label(f4, text="", wraplength=self.WRAP, justify='left')
+    self.resultLab.grid(row=7, column=0, columnspan=2, sticky='w')
+    Label(f4, text="To use it on the real robot: Save, then on the AI Robot Control tab choose "
+                   "\"Trained Model\" and your file, and type \"pick up the …\" - the same way "
+                   "you would use ChatGPT.", style="Muted.TLabel", wraplength=self.WRAP,
+          justify='left').grid(row=8, column=0, columnspan=2, sticky='w', pady=(6, 0))
+
+    # right: pictures, graph, log
+    Label(right, text="Seen from above - the part's long side runs left to right. Dots: where each "
+                      "try really gripped (after the errors). Outline: the best grip so far. "
+                      "Click the part to move its balance point there.",
+          style="Muted.TLabel", wraplength=760, justify='left').pack(anchor='w')
+    self.top = tk.Canvas(right, height=self.TOP_H, bg=ui.C['surface'], highlightthickness=0,
+                         cursor='crosshair')
+    self.top.pack(fill='x', pady=(2, 6))
+    self.top.bind('<Button-1>', self._top_click)
+    self._top_map = None             # (W, H, scale) of the last top-view drawing, for clicks
+    Label(right, text="Seen from the side - the best grip's fingers and the table",
+          style="Muted.TLabel").pack(anchor='w')
+    self.side = tk.Canvas(right, height=self.SIDE_H, bg=ui.C['surface'], highlightthickness=0)
+    self.side.pack(fill='x', pady=(2, 6))
+    Label(right, text="Learning curve", style="Muted.TLabel").pack(anchor='w')
+    self.graph = tk.Canvas(right, height=self.GRAPH_H, bg=ui.C['surface'], highlightthickness=0)
+    self.graph.pack(fill='x', pady=(2, 6))
+    logf = ttk.Frame(right)
+    logf.pack(fill='both', expand=True)
+    self.log = tk.Text(logf, height=8, wrap='word', font=ui.F(10), relief='flat', padx=8, pady=6,
+                       state='disabled')
+    sb = ttk.Scrollbar(logf, command=self.log.yview)
+    self.log.config(yscrollcommand=sb.set)
+    self.log.pack(side='left', fill='both', expand=True)
+    sb.pack(side='left', fill='y')
+    for k, col in RL_COL.items():
+      self.log.tag_config(k, foreground=col)
+    self.log.tag_config('err', foreground=ui.C['danger'])
+    self.log.tag_config('head', font=ui.F(10, 'bold'))
+    for cv in (self.top, self.side, self.graph):
+      cv.bind('<Configure>', lambda _e: self._redraw(force=True))
+
+    self._where_changed()
+    self._method_note()
+    self._name_default()
+    self._load_part()
+    self._built = True
+    self._sync_virtual()
+    self.say("Pick a part, choose where the real one will be, then click Train. The virtual robot "
+             "tries hundreds of grips; a referee (rules you can see under 'Rules and gripper…') "
+             "scores each one, and the learner only ever sees the score.", 'head')
+    self._poll()
+
+  # -- small helpers
+  def _scroll_column(self, parent):
+    """Left control column in a vertically scrolling canvas (the window may be shorter than
+    the controls). Returns the inner frame to put the controls in."""
+    outer = ttk.Frame(parent, padding=(8, 8, 0, 8))
+    outer.pack(side='left', fill='y')
+    try:
+      bg = ttk.Style().lookup('TFrame', 'background') or None
+    except tk.TclError:
+      bg = None
+    canvas = tk.Canvas(outer, highlightthickness=0, bd=0, **({'bg': bg} if bg else {}))
+    bar = ttk.Scrollbar(outer, orient='vertical', command=canvas.yview)
+    canvas.configure(yscrollcommand=bar.set)
+    canvas.pack(side='left', fill='y')
+    bar.pack(side='left', fill='y', padx=(2, 8))
+    inner = ttk.Frame(canvas, padding=(0, 0, 4, 0))
+    canvas.create_window((0, 0), window=inner, anchor='nw')
+    inner.bind('<Configure>', lambda _e: canvas.configure(scrollregion=canvas.bbox('all'),
+                                                          width=inner.winfo_reqwidth()))
+
+    ui.wheel_scroll(canvas)                  # the wheel scrolls this column under the mouse
+    return inner
+
+  def say(self, text, tag=None):
+    def put():
+      try:
+        self.log.config(state='normal')
+        self.log.insert('end', text + "\n", tag or ())
+        if int(self.log.index('end-1c').split('.')[0]) > 400:
+          self.log.delete('1.0', '100.0')
+        self.log.see('end')
+        self.log.config(state='disabled')
+      except tk.TclError:
+        pass
+    if threading.current_thread() is threading.main_thread():
+      put()
+    else:
+      root.after(0, put)
+
+  def _num(self, entry, default, lo, hi):
+    try:
+      return max(lo, min(hi, float(entry.get().strip())))
+    except (TypeError, ValueError):
+      return default
+
+  def _name(self):
+    return self.nameEntry.get().strip() or (self.part.name if self.part else "part")
+
+  def _name_default(self):
+    if not self.auto_name:
+      return
+    shape = self.shapeVar.get()
+    base = (os.path.splitext(os.path.basename(self.stl_path))[0].replace('_', ' ') if shape == RL_STL and self.stl_path
+            else ('part' if shape == RL_STL else shape.lower()))
+    self.nameEntry.delete(0, 'end')
+    self.nameEntry.insert(0, f"{self.colourVar.get()} {base}")
+
+  def _method_note(self):
+    self.methodNote.config(text=ar4_rl.LEARNERS[self.methodVar.get()].about)
+
+  def _where_changed(self):
+    mode = self.whereVar.get()
+    n = ar4_rl.NOISE_DEFAULTS[mode]
+    for e, v in ((self.posEntry, n['pos']), (self.angEntry, n['ang'])):
+      e.delete(0, 'end')
+      e.insert(0, f"{v:g}")
+    if mode == 'camera':
+      txt = ("The camera sees the part's centre and long side (a few mm and degrees off) but "
+             "cannot tell its two ends apart, so the grip must work either way round. Picking "
+             "finds it with a colour finder, so no AI key is needed.")
+    else:
+      txt = (f"Lay the real part in the middle of the camera's view (the look pose, X "
+             f"{_ai_f('AIlookX', 300.0):.0f} Y {_ai_f('AIlookY', 0.0):.0f}) with its long side pointing "
+             "straight away from the robot. The error is how carefully a person places it.")
+    self.whereNote.config(text=txt)
+
+  def _slow_changed(self):
+    if self.trainer is not None:
+      self.trainer.delay = 0.06 if self.slowVar.get() else 0.0
+
+  def _make_sim(self):
+    noise = {'pos': self._num(self.posEntry, 3.0, 0.0, 50.0), 'ang': self._num(self.angEntry, 4.0, 0.0, 90.0)}
+    return ar4_rl.GripSim(self.part, grip=self.grip, rule=self.rule, mode=self.whereVar.get(),
+                          noise=noise, rewards=self.rewards)
+
+  # -- the part
+  def _shape_changed(self):
+    if self.shapeVar.get() == RL_STL:
+      self.stlRow.grid()
+      if not self.stl_path:
+        self.choose_stl()
+        return
+    else:
+      self.stlRow.grid_remove()
+    self._name_default()
+    self._load_part()
+
+  def choose_stl(self):
+    p = fd.askopenfilename(parent=self.win, title="Choose the part's STL file",
+                           filetypes=[("STL files", "*.stl *.STL"), ("All files", "*.*")])
+    if p:
+      self.stl_path = p
+      self.stlLab.config(text=os.path.basename(p))
+      self._name_default()
+    self._load_part()
+
+  def _load_part(self):
+    if self.trainer is not None and not self.trainer.done:
+      self.trainer.stop()
+    shape = self.shapeVar.get()
+    try:
+      if shape == RL_STL:
+        if not self.stl_path:
+          self.part = None
+          self.partLab.config(text="Choose an STL file.")
+          self._redraw(force=True)
+          return
+        self.partLab.config(text="Loading…")
+        self.win.update_idletasks()
+        part = ar4_rl.make_part(self._name(), {'kind': 'stl', 'path': self.stl_path}, RL_UNITS[self.unitVar.get()])
+      else:
+        part = ar4_rl.make_part(self._name(), {'kind': 'builtin', 'shape': RL_SHAPES[shape]})
+    except Exception as e:
+      self.part = None
+      self.partLab.config(text=f"Could not load the part: {e}")
+      self._redraw(force=True)
+      return
+    self._set_part(part)
+
+  def _set_part(self, part, keep=False):
+    self.part = part
+    self.sil = None
+    if not keep:
+      self.learned, self.policy_path, self.results, self.pick = None, None, [], None
+      self.trainer = None
+    self._part_text()
+    self._show_learned()
+    self._redraw(force=True)
+    if getattr(self, '_built', False) and _rl_virtual_open() and not self.busy:
+      self.put_virtual()                           # swap the part on the open virtual table too
+
+  def _part_text(self):
+    p = self.part
+    txt = p.describe()
+    L, W, H = p.size
+    warn = []
+    if min(W, H) > self.grip['open']:
+      warn.append(f"It is wider than the open jaws ({self.grip['open']:.0f} mm) every way - no grip can work.")
+    elif W > self.grip['open']:
+      warn.append(f"It is wider than the open jaws ({self.grip['open']:.0f} mm) across; only a narrower spot can work.")
+    if max(L, W, H) > 400:
+      warn.append("Very big - check the units.")
+    if max(L, W, H) < 4:
+      warn.append("Very small - check the units.")
+    self.partLab.config(text=txt + ("\n" + " ".join(warn) if warn else ""),
+                        foreground=ui.C['danger'] if warn else ui.C['fg'])
+
+  def _top_click(self, e):
+    """Click on the top view: put the balance point there (part frame, mm)."""
+    if self.part is None or self._top_map is None:
+      return
+    W, H, s = self._top_map
+    self.set_balance(((e.x - W / 2) / s, (H / 2 - e.y) / s))
+
+  def set_balance(self, xy):
+    """Move the balance point the referee scores against (None: back to the centre of mass)."""
+    if self.part is None:
+      return
+    if self.trainer is not None and not self.trainer.done:
+      self.say("Stop training before moving the balance point.", 'err')
+      return
+    if xy is None and self.part.balance is None:
+      return
+    self.part.set_balance(xy)
+    b = self.part.balance_xy()
+    if xy is None:
+      self.say("Balance point back on the centre of mass.")
+    else:
+      self.say(f"Balance point set to {b[0]:+.0f} mm along, {b[1]:+.0f} mm across.")
+    if self.learned is not None:
+      self.say("The grip it learned used the old balance point - Train again to use the new one.")
+    self._ends_warning()
+    self._part_text()
+    self._buttons()
+    self._redraw(force=True)
+
+  def _ends_warning(self):
+    """Camera mode can't tell a long part's ends apart, so a balance point near one end is
+    hit only half the time - and the learner can't tell which end it should be."""
+    p = self.part
+    if (p is not None and p.balance is not None and p.has_axis and self.whereVar.get() == 'camera'
+            and abs(p.balance[0]) > 0.15 * p.size[0]):
+      self.say("Your balance point is near one end, but the camera can't tell the two ends apart: "
+               "every grip lands at either end half the time, so the learner may settle on either "
+               "end and hold only about half the time. To grip that end every time, choose \"I put "
+               "it on the marked spot\" in section 2.", 'err')
+
+  def flip(self):
+    if self.part is None:
+      return
+    if not self.part.flip():
+      self.say("It only rests one way.")
+    self._set_part(self.part)
+
+  # -- training
+  def train_toggle(self):
+    if self.trainer is not None and not self.trainer.done:
+      self.trainer.stop()
+      return
+    if self.part is None:
+      self.say("Choose a part first.", 'err')
+      return
+    self.part.name = self._name()
+    tries = int(self._num(self.triesEntry, 400, 10, 50000))
+    sim = self._make_sim()
+    self.trainer = ar4_rl.Trainer(sim, self.methodVar.get(), tries=tries)
+    self.trainer.delay = 0.06 if self.slowVar.get() else 0.0
+    self.learned, self.policy_path, self.results = None, None, []
+    self.logged = 0
+    self._ends_warning()
+    self.say(f"Training: {self.methodVar.get()}, {tries} tries on the virtual {self.part.name}"
+             f" ({'camera finds it' if sim.mode == 'camera' else 'placed on the spot'}, error "
+             f"±{sim.noise['pos']:g} mm / ±{sim.noise['ang']:g}°).", 'head')
+    self.trainer.start()
+    self.trainBut.config(text="■ Stop")
+    self._show_learned()
+
+  def _finish_training(self):
+    tr = self.trainer
+    grip, rate = tr.best()
+    hist, tests = tr.snapshot()
+    sim = tr.sim
+    base = sim.success_rate({'along': 0.0, 'angle': 0.0, 'height': _ai_f('AIgraspH', 15.0)}, 100, seed=7)
+    self.learned = {'grip': grip, 'rate': rate, 'method': self.methodVar.get(), 'tries': len(hist),
+                    'baseline': base, 'sim': sim}
+    self.trainBut.config(text="▶ Train")
+    if tr.error:
+      self.say(f"Training stopped with an error: {tr.error}", 'err')
+    held = sum(h['held'] for h in hist)
+    self.say(f"Done: {len(hist)} tries in {time.time() - tr.started:.1f} s, {held} held while learning. "
+             f"Best grip: {grip['along']:+.0f} mm along, jaws turned {grip['angle']:+.0f}°, TCP "
+             f"{grip['height']:.0f} mm up (best of {(tr.tests[-1] if tr.tests else {}).get('compared', 1)} "
+             f"finalists) - held in {rate:.0%} of {tr.final_n} test tries. The AI's usual "
+             f"grip (middle, straight across, {_ai_f('AIgraspH', 15.0):.0f} mm) holds {base:.0%}.", 'head')
+    self._show_learned()
+
+  def _show_learned(self):
+    L = self.learned
+    if L is None:
+      txt = "Training…" if self.trainer is not None and not self.trainer.done else "Not trained yet."
+    else:
+      g = L['grip']
+      txt = (f"Grip {g['along']:+.0f} mm along the part, jaws turned {g['angle']:+.0f}° from straight "
+             f"across, TCP {g['height']:.0f} mm above the table.\nVirtual tests: held {L['rate']:.0%}"
+             f" ({L['method']}, {L['tries']} tries). The AI's usual grip: {L.get('baseline', 0):.0%}.")
+      if self.policy_path:
+        txt += f"\nSaved: {os.path.basename(self.policy_path)}"
+    self.learnLab.config(text=txt)
+    self.resultLab.config(text=ar4_rl.result_summary(self.results))
+    self._buttons()
+
+  def _buttons(self):
+    try:
+      ready = self.learned is not None and not self.busy and _rl_virtual_open()
+      self.balBut.config(state='normal' if self.part is not None and self.part.balance is not None else 'disabled')
+      for b, on in ((self.saveBut, self.learned is not None), (self.pickBut, ready),
+                    (self.virtBut, (self.part is not None or _rl_virtual_open()) and not self.busy),
+                    (self.backBut, self.pick is not None and not self.busy and _rl_virtual_open())):
+        b.config(state='normal' if on else 'disabled')
+    except tk.TclError:
+      pass
+
+  # -- rules dialog
+  def edit_rules(self):
+    d = tk.Toplevel(self.win)
+    d.title("Rules and gripper")
+    d.configure(bg=ui.C['bg'])
+    d.transient(self.win)
+    fr = ttk.Frame(d, padding=10)
+    fr.pack(fill='both', expand=True)
+    Label(fr, text="The referee's rules are plain geometry written by a person - they decide each "
+                   "try's score. The learner never sees them, only the reward. Change them and train "
+                   "again to see what the robot learns instead (set 'Near the balance point' to 0 and "
+                   "it will happily grip the very end).", wraplength=430, justify='left').grid(
+        row=0, column=0, columnspan=2, sticky='w', pady=(0, 8))
+    entries = {}
+    row = 1
+    for title, labels, vals in (("Gripper (measure your real one)", ar4_rl.GRIPPER_LABELS, self.grip),
+                                ("Rules", ar4_rl.RULE_LABELS, self.rule),
+                                ("Rewards (what the learner gets for each try)", ar4_rl.REWARD_LABELS, self.rewards)):
+      Label(fr, text=title, font=ui.F(10, 'bold')).grid(row=row, column=0, columnspan=2, sticky='w', pady=(6, 2))
+      row += 1
+      for k, lab in labels.items():
+        Label(fr, text=lab).grid(row=row, column=0, sticky='w')
+        e = ttk.Entry(fr, width=8, justify='center')
+        e.insert(0, f"{vals[k]:g}")
+        e.grid(row=row, column=1, sticky='e', pady=1)
+        entries[(title[0], k)] = e
+        row += 1
+    note = Label(fr, text="", style="Muted.TLabel", wraplength=430, justify='left')
+    note.grid(row=row, column=0, columnspan=2, sticky='w', pady=(6, 0))
+    row += 1
+
+    def measure():
+      m = _rl_measure_gripper()
+      if m is None:
+        note.config(text="Open the virtual robot first (Practice tab, or 'Put it on the virtual table').")
+        return
+      e = entries[('G', 'tip_below')]
+      e.delete(0, 'end')
+      e.insert(0, f"{m['tip_below']:g}")
+      extra = f" The CAD jaws are drawn {m['cad_gap']:g} mm apart (they may not be fully open)." if 'cad_gap' in m else ""
+      note.config(text=f"Measured from {m['file']}: the fingertips are {m['tip_below']:g} mm below the TCP.{extra}")
+
+    def defaults():
+      for (g, k), e in entries.items():
+        src = ar4_rl.GRIPPER_DEFAULTS if g == 'G' else (ar4_rl.RULE_DEFAULTS if g == 'R' else ar4_rl.REWARDS)
+        e.delete(0, 'end')
+        e.insert(0, f"{src[k]:g}")
+
+    def ok():
+      vals = {'G': {}, 'R': {}, 'W': {}}
+      for (g, k), e in entries.items():
+        try:
+          vals[g][k] = float(e.get().strip())
+        except ValueError:
+          note.config(text=f"'{e.get()}' is not a number.")
+          return
+      self.grip = ar4_rl.gripper(vals['G'])
+      self.rule = ar4_rl.rules(vals['R'])
+      self.rewards = dict(ar4_rl.REWARDS, **vals['W'])
+      RUN['rl_rules'] = self.rule
+      for pre, vals_ in (('RLgrip_', self.grip), ('RLrule_', self.rule), ('RLreward_', self.rewards)):
+        for k, v in vals_.items():
+          CAL[pre + k] = f"{v:g}"
+      save_calibration(CAL)
+      d.destroy()
+      if self.part is not None:
+        self._part_text()
+      if self.learned is not None:
+        self.say("Rules changed: the learned grip was trained with the old ones - train again to compare.")
+      self._redraw(force=True)
+
+    b = ttk.Frame(fr)
+    b.grid(row=row, column=0, columnspan=2, sticky='ew', pady=(8, 0))
+    for c in (0, 1):
+      b.grid_columnconfigure(c, weight=1, uniform='rb')
+    # two even rows: tools on top, Defaults / OK below
+    ttk.Button(b, text="Measure from the virtual gripper", command=measure).grid(
+        row=0, column=0, sticky='ew', padx=(0, 3))
+    ttk.Button(b, text="See the code", command=lambda: self.show_rule_code(d, entries)).grid(
+        row=0, column=1, sticky='ew', padx=(3, 0))
+    ttk.Button(b, text="Defaults", command=defaults).grid(row=1, column=0, sticky='ew', padx=(0, 3), pady=(6, 0))
+    ttk.Button(b, text="OK", command=ok).grid(row=1, column=1, sticky='ew', padx=(3, 0), pady=(6, 0))
+
+  def show_rule_code(self, parent, entries=None):
+    """The Python that scores every try, straight from ar4_rl.py, with the values it uses now."""
+    import textwrap
+    w = tk.Toplevel(parent)
+    w.title("The code that scores every grip")
+    w.geometry("900x760")
+    w.configure(bg=ui.C['bg'])
+    top = ttk.Frame(w, padding=(10, 10, 10, 4))
+    top.pack(fill='x')
+    Label(top, wraplength=860, justify='left', text=(
+        "Every practice try runs GripSim.trial: it adds the camera / placing errors, asks the referee "
+        "(score_grip) for a verdict, rolls the dice against the grip's quality and hands the learner "
+        "one number - the reward. The referee checks the deal-breakers first (each one returns "
+        "straight away), then multiplies the three quality rules, each raised to its weight. "
+        "This is the code in ar4_rl.py exactly as it runs.")).pack(anchor='w')
+
+    def val(g, k, cur):
+      e = (entries or {}).get((g, k))
+      try:
+        return float(e.get().strip()) if e is not None else cur
+      except (ValueError, tk.TclError):
+        return cur
+
+    lines = ["# The values it is using now (the Rules and gripper window)"]
+    for title, g, d_ in (("grip", 'G', self.grip), ("rule", 'R', self.rule), ("rewards", 'W', self.rewards)):
+      lines.append(f"{title} = {{" + ", ".join(f"'{k}': {val(g, k, v):g}" for k, v in d_.items()) + "}")
+    text = "\n".join(lines) + "\n\n"
+    for head, src in ar4_rl.rule_code():
+      text += f"# ---- {head} " + "-" * max(4, 70 - len(head)) + "\n" + textwrap.dedent(src) + "\n"
+
+    body = ttk.Frame(w, padding=(10, 4, 10, 10))
+    body.pack(fill='both', expand=True)
+    t = tk.Text(body, wrap='none', font=('Consolas', 10), relief='flat', padx=8, pady=6,
+                bg=ui.C['surface'], fg=ui.C['fg'], insertbackground=ui.C['fg'])
+    ys = ttk.Scrollbar(body, command=t.yview)
+    xs = ttk.Scrollbar(body, orient='horizontal', command=t.xview)
+    t.config(yscrollcommand=ys.set, xscrollcommand=xs.set)
+    t.grid(row=0, column=0, sticky='nsew')
+    ys.grid(row=0, column=1, sticky='ns')
+    xs.grid(row=1, column=0, sticky='ew')
+    body.grid_rowconfigure(0, weight=1)
+    body.grid_columnconfigure(0, weight=1)
+    t.insert('1.0', text)
+    # light colouring: comments, strings, keywords
+    t.tag_config('com', foreground=ui.C['muted'])
+    t.tag_config('str', foreground=RL_COL['held'])
+    t.tag_config('kw', foreground=RL_BEST)
+    kws = r"\m(def|return|if|elif|else|for|in|and|or|not|import|from|class|with|while|True|False|None)\M"
+    for pat, tag in ((kws, 'kw'), (r"'[^'\n]*'|\"[^\"\n]*\"", 'str'), (r"#[^\n]*", 'com')):
+      start = '1.0'
+      cnt = tk.IntVar()
+      while True:
+        pos = t.search(pat, start, 'end', regexp=True, count=cnt)
+        if not pos or cnt.get() == 0:
+          break
+        end = f"{pos}+{cnt.get()}c"
+        t.tag_add(tag, pos, end)
+        start = end
+    t.tag_raise('com')
+    t.config(state='disabled')
+
+  # -- save / load
+  def save(self):
+    if self.learned is None or self.part is None:
+      return
+    self.part.name = self._name()
+    try:
+      self.policy_path = ar4_rl.save_policy(DIR, self.part, self.learned['sim'], self.learned['method'],
+                                            self.learned['grip'], self.learned['rate'], self.learned['tries'],
+                                            self.results, path=self.policy_path, colour=self.colourVar.get())
+    except Exception as e:
+      self.say(f"Could not save: {e}", 'err')
+      return
+    self.say(f"Saved the learned grip to {self.policy_path}")
+    self._show_learned()
+    try:
+      _ai_skills_refresh()          # the new file appears under "Trained grips the AI can use"
+    except tk.TclError:
+      pass
+
+  def load(self):
+    p = fd.askopenfilename(parent=self.win, title="Load a learned grip", initialdir=GRIP_RL_DIR
+                           if os.path.isdir(GRIP_RL_DIR) else DIR, filetypes=[("Learned grip", "*.json")])
+    if not p:
+      return
+    try:
+      data, part = ar4_rl.load_policy(p)
+    except Exception as e:
+      self.say(f"Could not load {os.path.basename(p)}: {e}", 'err')
+      return
+    src = data['part']['source']
+    if src.get('kind') == 'builtin':
+      self.shapeVar.set({v: k for k, v in RL_SHAPES.items()}.get(src['shape'], 'Pen'))
+      self.stlRow.grid_remove()
+    else:
+      self.shapeVar.set(RL_STL)
+      self.stl_path = part.source['path']
+      self.stlLab.config(text=os.path.basename(self.stl_path))
+      self.stlRow.grid()
+    if data['part'].get('colour') in AI_TEST_COLORS:
+      self.colourVar.set(data['part']['colour'])
+    self.auto_name = False
+    self.nameEntry.delete(0, 'end')
+    self.nameEntry.insert(0, data['name'])
+    tr = data.get('training', {})
+    self.whereVar.set(tr.get('where', 'camera'))
+    self._where_changed()
+    for e, k in ((self.posEntry, 'pos'), (self.angEntry, 'ang')):
+      if k in tr.get('noise', {}):
+        e.delete(0, 'end')
+        e.insert(0, f"{tr['noise'][k]:g}")
+    if tr.get('method') in ar4_rl.LEARNERS:
+      self.methodVar.set(tr['method'])
+      self._method_note()
+    self.grip = ar4_rl.gripper(data.get('gripper'))
+    self.rule = ar4_rl.rules(data.get('rules'))
+    self.rewards = dict(ar4_rl.REWARDS, **tr.get('rewards', {}))
+    RUN['rl_rules'] = self.rule
+    self._set_part(part)
+    sim = self._make_sim()
+    self.learned = {'grip': {k: float(v) for k, v in data['grip'].items()},
+                    'rate': float(data.get('virtual_success', 0.0)), 'method': tr.get('method', '?'),
+                    'tries': int(tr.get('tries', 0)), 'sim': sim,
+                    'baseline': sim.success_rate({'along': 0.0, 'angle': 0.0,
+                                                  'height': _ai_f('AIgraspH', 15.0)}, 100, seed=7)}
+    self.policy_path, self.results = p, list(data.get('results', []))
+    self.say(f"Loaded {os.path.basename(p)} (saved {data.get('saved', '?')}).", 'head')
+    self._show_learned()
+    self._redraw(force=True)
+
+  # -- using it on a robot
+  def toggle_virtual(self):
+    """Test on Virtual Robot <-> Close Virtual Robot (the label follows _rl_virtual_open, so
+    closing the virtual robot window by hand turns it back too)."""
+    if self.busy:
+      return
+    if not _rl_virtual_open():
+      self.put_virtual()
+      return
+    if AI_ASSISTANT.busy.locked():
+      self.say("The AI is running a command: wait for it or click Stop the robot first.", 'err')
+      return
+    RUN['ai_practice_opened_vr'] = True    # End practice then closes the window even if it was open before
+    ai_practice_toggle()                   # ends practice: parts off, camera and online mode put back
+    self.say("Virtual robot closed and practice ended.")
+    self._sync_virtual()
+
+  def _sync_virtual(self):
+    try:
+      self.virtBut.config(text="Close Virtual Robot" if _rl_virtual_open() else "Test on Virtual Robot")
+    except tk.TclError:
+      pass
+    self._buttons()
+
+  def put_virtual(self):
+    if self.part is None or self.busy:
+      return
+    was_real = _ai_real_robot()
+    if not _ai_practice_ready():      # starts practice: offline, virtual camera, virtual robot open
+      return
+    if was_real:
+      self.say("Practice started: the program is offline and uses the virtual camera, so the real robot "
+               "will not move. Click Close Virtual Robot to go back to the real robot.")
+    self.part.name = self._name()
+    _o, clash = _rl_put_on_table(self.part, self.colourVar.get(), self.whereVar.get())
+    where = "on the marked spot, long side pointing away from the robot" if self.whereVar.get() == 'placed' \
+        else "at a random spot, turned any way"
+    self.say(f"The {self.part.name} is on the virtual table {where}. Click Pick it. "
+             "(Ctrl + drag it in the virtual robot to move it.)")
+    if clash:
+      self.say("It may touch another part - clear the table on the Practice tab if the grip fails.", 'err')
+    self._sync_virtual()
+
+  def pick_it(self):
+    """Virtual robot only: the real robot uses the saved model from the AI Robot Control tab."""
+    if self.learned is None or self.busy:
+      return
+    if not _rl_virtual_open() or not any(o.get('rl') is not None for o in _ai_test_objects_alive()):
+      self.say("Click Test on Virtual Robot first.", 'err')
+      return
+    if not AI_ASSISTANT.busy.acquire(blocking=False):
+      self.say("The AI is running a command: wait for it or stop it first.", 'err')
+      return
+    self.busy = True
+    self._buttons()
+    threading.Thread(target=self._pick_job, args=(self.whereVar.get(), dict(self.learned['grip']),
+                                                  self._name(), self.colourVar.get()), daemon=True).start()
+
+  def _pick_job(self, mode, grip, name, colour):
+    try:
+      AI_ASSISTANT.stop_requested = False
+      off = _ai_f('AIgripYawOff', 0.0)
+      if mode == 'camera':
+        # the same colour finder Trained Model uses on the AI tab (no AI key needed)
+        self.say(f"Looking for the {name} with the camera (colour finder: {colour})…")
+        found, _jpeg = AI_ASSISTANT.find_once(name, colour=colour)
+        if not found:
+          self.say(f"The camera did not find anything {colour}. Is the part in view?", 'err')
+          return
+        it = found[0]
+        x, y = float(it['x_mm']), float(it['y_mm'])
+        axis = float(it.get('grasp_yaw_deg', 0.0)) - 90.0 - off if 'length_mm' in it else 0.0
+        seen = (f"Found it at X {x:.0f} Y {y:.0f}, long side at {ar4_camcal.wrap90(axis):.0f}°"
+                if 'length_mm' in it else f"Found it at X {x:.0f} Y {y:.0f} (no long side seen)")
+      else:
+        x = y = None
+        axis = 0.0
+        seen = f"Using the marked spot X {_ai_f('AIlookX', 300.0):.0f} Y {_ai_f('AIlookY', 0.0):.0f}"
+      p = _rl_grip_pose(x, y, axis, grip, real=False)
+      self.say(f"{seen}. Learned grip -> X {p['x']:.0f} Y {p['y']:.0f}, gripper turned {p['yaw']:.0f}°, "
+               f"TCP {grip['height']:.0f} mm above the table.")
+      RUN['rl_last'] = None
+      res = ai_pick(p['x'], p['y'], p['yaw'], z=p['z'])
+      self.pick = {'x': p['x'], 'y': p['y'], 'yaw': p['yaw']}
+      if not res.get('ok'):
+        self.say(f"The pick did not finish: {res.get('error', 'failed')}", 'err')
+        return
+      if res.get('result'):
+        self.say(res['result'])
+      last = RUN.get('rl_last')
+      held = bool(last and last.get('held'))
+      self.say("It held." if held else "It did not hold.", 'held' if held else 'crash')
+      root.after(0, lambda: self._record('virtual', held))
+    except Exception as e:
+      self.say(f"Pick failed: {e}", 'err')
+    finally:
+      AI_ASSISTANT.busy.release()
+      self.busy = False
+      root.after(0, self._show_learned)
+
+  def _record(self, where, held):
+    self.results.append({'time': time.strftime("%Y-%m-%d %H:%M"), 'robot': where, 'held': bool(held)})
+    if self.policy_path:
+      try:
+        ar4_rl.add_result(self.policy_path, where, held)
+      except Exception as e:
+        self.say(f"Could not write the result to the file: {e}", 'err')
+    self._show_learned()
+
+  def put_back(self):
+    if self.pick is None or self.busy or not _rl_virtual_open():
+      return
+    if not AI_ASSISTANT.busy.acquire(blocking=False):
+      self.say("The AI is running a command: wait for it or stop it first.", 'err')
+      return
+    self.busy = True
+    self._buttons()
+    pk = dict(self.pick)
+
+    def job():
+      try:
+        AI_ASSISTANT.stop_requested = False
+        res = ai_place(pk['x'], pk['y'], 'table', pk['yaw'])
+        if not res.get('ok'):
+          self.say(f"Putting it back did not finish: {res.get('error', 'failed')}", 'err')
+          return
+        ai_park()
+        self.say("Put it back and returned to the look pose.")
+        self.pick = None
+      except Exception as e:
+        self.say(f"Put back failed: {e}", 'err')
+      finally:
+        AI_ASSISTANT.busy.release()
+        self.busy = False
+        root.after(0, self._show_learned)
+    threading.Thread(target=job, daemon=True).start()
+
+  # -- drawing
+  def _silhouette(self, xy):
+    span = float(np.ptp(xy, axis=0).max())
+    res = max(0.4, span / 700.0)                        # mm per pixel
+    lo = xy.min(0) - 3 * res
+    ij = ((xy - lo) / res).astype(int)
+    img = np.zeros((ij[:, 1].max() + 4, ij[:, 0].max() + 4), np.uint8)
+    img[ij[:, 1], ij[:, 0]] = 255
+    k = max(3, int(round(1.6 / res)) | 1)
+    img = cv2.morphologyEx(cv2.dilate(img, np.ones((k, k), np.uint8)), cv2.MORPH_CLOSE,
+                           np.ones((2 * k + 1, 2 * k + 1), np.uint8))
+    cs, _ = cv2.findContours(img, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    return [c.reshape(-1, 2) * res + lo for c in cs if len(c) >= 3]
+
+  def _jaws(self, cv, T, g, jaw_deg, col, width, fill=''):
+    t = math.radians(jaw_deg)
+    c = np.array([math.cos(t), math.sin(t)])
+    sd = np.array([-c[1], c[0]])
+    o, th, fw = self.grip['open'] / 2.0, self.grip['finger_t'], self.grip['finger_w'] / 2.0
+    g = np.asarray(g, float)
+    for sign in (1.0, -1.0):
+      m = g + sign * c * (o + th / 2.0)
+      pts = [m + c * th / 2 + sd * fw, m + c * th / 2 - sd * fw, m - c * th / 2 - sd * fw, m - c * th / 2 + sd * fw]
+      cv.create_polygon(*[v for q in pts for v in T(*q)], outline=col, fill=fill, width=width)
+    cv.create_line(*T(*(g - c * o)), *T(*(g + c * o)), fill=col, dash=(3, 3))
+
+  def _best_now(self):
+    if self.trainer is not None and not self.trainer.done:
+      _h, tests = self.trainer.snapshot()
+      return tests[-1]['grip'] if tests else None
+    return self.learned['grip'] if self.learned else None
+
+  def _redraw(self, force=False):
+    hist, tests = self.trainer.snapshot() if self.trainer is not None else ([], [])
+    key = (id(self.part), len(hist), len(tests), id(self.learned), self.part.pose_i if self.part else -1)
+    if key == self.shown and not force:
+      return
+    self.shown = key
+    try:
+      self._draw_top(hist)
+      self._draw_side()
+      self._draw_graph(hist, tests)
+    except tk.TclError:
+      pass
+
+  def _draw_top(self, hist):
+    cv = self.top
+    cv.delete('all')
+    W, H = max(cv.winfo_width(), 300), self.TOP_H
+    p = self.part
+    if p is None:
+      cv.create_text(W / 2, H / 2, text="No part", fill=ui.C['muted'])
+      return
+    if self.sil is None:
+      self.sil = (self._silhouette(p.pts[:, [0, 1]]), self._silhouette(p.pts[:, [0, 2]]))
+    hx = p.size[0] / 2 + 30
+    hy = p.size[1] / 2 + self.grip['open'] / 2 + self.grip['finger_t'] + 8
+    s = min((W - 20) / (2 * hx), (H - 20) / (2 * hy))
+    T = lambda x, y: (W / 2 + x * s, H / 2 - y * s)
+    self._top_map = (W, H, s)
+    for poly in self.sil[0]:
+      cv.create_polygon(*[v for q in poly for v in T(*q)], fill=RL_PART_FILL, outline=RL_PART_LINE)
+    if p.balance is not None:                          # centre of mass, faint, for reference
+      mx, my = T(p.com[0], p.com[1])
+      cv.create_line(mx - 4, my, mx + 4, my, fill='#8a8f96', width=1)
+      cv.create_line(mx, my - 4, mx, my + 4, fill='#8a8f96', width=1)
+    b = p.balance_xy()
+    col = '#c2410c' if p.balance is not None else '#333333'
+    cx, cy = T(b[0], b[1])
+    cv.create_line(cx - 6, cy, cx + 6, cy, fill=col, width=2)
+    cv.create_line(cx, cy - 6, cx, cy + 6, fill=col, width=2)
+    cv.create_text(cx + 8, cy - 8, text="balance point (yours)" if p.balance is not None else "balance point",
+                   anchor='sw', fill=col, font=ui.F(8))
+    for h in hist[-700:]:
+      x, y = T(h['at'][0], h['at'][1])
+      col = RL_COL[_rl_outcome(h)]
+      cv.create_oval(x - 2.5, y - 2.5, x + 2.5, y + 2.5, fill=col, outline='')
+    if hist and self.trainer is not None and not self.trainer.done:
+      h = hist[-1]
+      self._jaws(cv, T, h['at'][:2], h['at'][2], RL_COL[_rl_outcome(h)], 1)
+    best = self._best_now()
+    if best:
+      self._jaws(cv, T, (best['along'], 0.0), 90.0 + best['angle'], RL_BEST, 3)
+    sb = 10.0 ** math.floor(math.log10(max(p.size[0] / 3, 1)))
+    x0, y0 = 12, H - 12
+    cv.create_line(x0, y0, x0 + sb * s, y0, fill=ui.C['muted'], width=2)
+    cv.create_text(x0, y0 - 4, text=f"{sb:g} mm", anchor='sw', fill=ui.C['muted'], font=ui.F(8))
+    lx = W - 10
+    for k in ('crash', 'missed', 'slipped', 'held'):
+      cv.create_text(lx, 12, text=k, anchor='ne', fill=RL_COL[k], font=ui.F(9, 'bold'))
+      lx -= 9 * len(k) + 12
+
+  def _draw_side(self):
+    cv = self.side
+    cv.delete('all')
+    W, H = max(cv.winfo_width(), 300), self.SIDE_H
+    p = self.part
+    if p is None or self.sil is None:
+      return
+    g = self.grip
+    best = self._best_now()
+    top_z = max(p.size[2], (best['height'] - g['tip_below'] + g['finger_len'] + 8) if best else 0) + 8
+    hx = p.size[0] / 2 + 30
+    s = min((W - 20) / (2 * hx), (H - 24) / (top_z + 6))
+    T = lambda x, z: (W / 2 + x * s, H - 14 - z * s)
+    cv.create_line(0, T(0, 0)[1], W, T(0, 0)[1], fill=ui.C['muted'], width=2)
+    cv.create_text(8, T(0, 0)[1] + 2, text="table", anchor='nw', fill=ui.C['muted'], font=ui.F(8))
+    for poly in self.sil[1]:
+      cv.create_polygon(*[v for q in poly for v in T(*q)], fill=RL_PART_FILL, outline=RL_PART_LINE)
+    if best:
+      tip = best['height'] - g['tip_below']
+      x = best['along']
+      fw = g['finger_w'] / 2
+      cv.create_rectangle(*T(x - fw, tip), *T(x + fw, tip + g['finger_len']), outline=RL_BEST, width=2)
+      cv.create_rectangle(*T(x - fw - 4, tip + g['finger_len']), *T(x + fw + 4, tip + g['finger_len'] + 8),
+                          outline=RL_BEST, width=2, dash=(3, 3))
+      tx, tz = T(x + fw + 6, best['height'])
+      cv.create_line(tx - 4, tz, tx + 6, tz, fill=RL_BEST, width=2)
+      cv.create_text(tx + 8, tz, text=f"TCP {best['height']:.0f} mm", anchor='w', fill=RL_BEST, font=ui.F(8))
+
+  def _draw_graph(self, hist, tests):
+    cv = self.graph
+    cv.delete('all')
+    W, H = max(cv.winfo_width(), 300), self.GRAPH_H
+    x0, y0, x1, y1 = 46, 22, W - 12, H - 24
+    total = self.trainer.tries if self.trainer is not None else 1
+    X = lambda i: x0 + (x1 - x0) * i / max(total, 1)
+    Y = lambda r: y1 - (y1 - y0) * r
+    for r in (0.0, 0.5, 1.0):
+      cv.create_line(x0, Y(r), x1, Y(r), fill=ui.C['muted'], dash=(2, 4) if r else ())
+      cv.create_text(x0 - 6, Y(r), text=f"{r:.0%}", anchor='e', fill=ui.C['muted'], font=ui.F(8))
+    cv.create_text((x0 + x1) / 2, H - 4, text="tries", anchor='s', fill=ui.C['muted'], font=ui.F(8))
+    cv.create_text(x0, 4, text="— held, average of the last 20 tries     ● the best grip so far, "
+                               "tested 50 times", anchor='nw', fill=ui.C['fg'], font=ui.F(8))
+    if len(hist) >= 2:
+      held = np.array([h['held'] for h in hist], float)
+      k = 20
+      roll = np.convolve(held, np.ones(k))[:len(held)] / np.minimum(np.arange(1, len(held) + 1), k)
+      step = max(1, len(roll) // 500)
+      pts = [v for i in range(0, len(roll), step) for v in (X(i + 1), Y(roll[i]))]
+      if len(pts) >= 4:
+        cv.create_line(*pts, fill=RL_BEST, width=2)
+    if tests:
+      pts = [v for t in tests for v in (X(t['n']), Y(t['rate']))]
+      if len(pts) >= 4:
+        cv.create_line(*pts, fill=RL_COL['held'], width=1)
+      for t in tests:
+        cv.create_oval(X(t['n']) - 3, Y(t['rate']) - 3, X(t['n']) + 3, Y(t['rate']) + 3,
+                       fill=RL_COL['held'], outline='')
+
+  # -- the loop
+  def _poll(self):
+    try:
+      if not self.win.winfo_exists():
+        return
+    except tk.TclError:
+      return
+    tr = self.trainer
+    if tr is not None:
+      hist, _tests = tr.snapshot()
+      new = hist[self.logged:]
+      if new:
+        show = new if tr.delay else new[-6:]
+        if len(new) > len(show):
+          self.say(f"… {len(new) - len(show)} more tries …")
+        for h in show:
+          g = h['grip']
+          self.say(f"#{h['n']}: {g['along']:+.0f} mm, {g['angle']:+.0f}°, {g['height']:.0f} mm -> "
+                   f"{_rl_outcome(h)}  ({h['why']})", _rl_outcome(h))
+        self.logged = len(hist)
+      if tr.done and self.learned is None and self.trainBut.cget('text') != "▶ Train":
+        self._finish_training()
+    open_ = _rl_virtual_open()
+    if open_ != (self.virtBut.cget('text') == "Close Virtual Robot"):
+      self._sync_virtual()            # the virtual robot was opened or closed somewhere else
+    if open_:
+      txt, col = "Pick it moves the VIRTUAL robot.", ui.C['caution']
+    else:
+      txt, col = "Click Test on Virtual Robot to try the learned grip.", ui.C['muted']
+    self.targetLab.config(text=txt, foreground=col)
+    self._buttons()
+    self._redraw()
+    self.win.after(150, self._poll)
+
+  def close(self):
+    if self.trainer is not None:
+      self.trainer.stop()
+    RUN['rl_window'] = None
+    try:
+      self.win.destroy()
+    except tk.TclError:
+      pass
+
+
+def ai_show_grip_trainer():
+  w = RUN.get('rl_window')
+  if w is not None:
+    try:
+      w.win.deiconify()
+      w.win.lift()
+      return
+    except tk.TclError:
+      pass
+  RUN['rl_window'] = GripTrainWindow()
+
+
+def ai_show_memory():
+  m = AI_ASSISTANT.memory
+  if not m.lessons and not m.attempts:
+    ai_log('tool', "Memory is empty: nothing learned yet.")
+    return
+  for l in m.lessons:
+    ai_log('tool', f"lesson: {l['text']}" + (f"  [{l['model']}]" if l.get('model') else ''))
+  for a in m.attempts[-3:]:
+    ai_log('tool', f"attempt {a.get('time', '')}: \"{a.get('command', '')}\" ({a.get('model', '')}) -> {a.get('outcome', '')}")
+
+
+def ai_forget_memory():
+  if not messagebox.askyesno("Forget memory", "Delete everything the AI has learned and its attempt log?"):
+    return
+  AI_ASSISTANT.memory.clear()
+  _ai_memory_status()
+  ai_log('tool', "Memory cleared.")
+
+
+def ai_run_command(text=None):
+  text = (text if text is not None else aiCmdEntry.get()).strip()
+  if not text:
+    return
+  if AI_ASSISTANT.busy.locked():
+    ai_log('err', "A command is already running - press Stop first.")
+    return
+  ai_save_settings(quiet=True)
+  aiCmdEntry.delete(0, 'end')
+  ai_log('user', text)
+  if not _ai_real_robot():
+    ai_log('tool', "No robot connected: running on the virtual robot.")
+
+  repeat = bool(aiRepeatVal.get())
+  try:
+    pause = max(0.0, min(600.0, float(CAL.get('AIrepeatPause') or 3)))
+  except ValueError:
+    pause = 3.0
+  try:
+    max_fails = max(1, int(float(CAL.get('AIrepeatFails') or 3)))
+  except ValueError:
+    max_fails = 3
+  RUN['ai_repeat_stop'] = False
+  count = {'runs': 0, 'ok': 0, 'bad': 0}
+
+  def show():
+    if repeat:
+      aiRepeatCount.config(text=f"Run {count['runs']}:  {count['ok']} went well, {count['bad']} had problems")
+
+  def worker():
+    streak = 0
+    try:
+      while True:
+        count['runs'] += 1
+        if repeat and count['runs'] > 1:
+          ai_log('user', f"{text}   (repeat {count['runs']})")
+        AI_ASSISTANT.run_command(text)
+        good = getattr(AI_ASSISTANT, 'last_outcome', '') == 'finished'
+        count['ok' if good else 'bad'] += 1
+        streak = 0 if good else streak + 1
+        root.after(0, show)
+        if not repeat or RUN['ai_repeat_stop'] or AI_ASSISTANT.stop_requested:
+          break
+        if streak >= max_fails:
+          ai_log('err', f"Repeat stopped: {streak} runs in a row had problems. Check the robot and the part, "
+                        "then send the command again.")
+          break
+        t_end = time.monotonic() + pause            # pause, but let Stop end it at once
+        while time.monotonic() < t_end and not RUN['ai_repeat_stop']:
+          time.sleep(0.1)
+        if RUN['ai_repeat_stop']:
+          break
+    except ar4_ai.AIError as e:
+      ai_log('err', str(e))
+    except Exception as e:
+      logger.exception("AI command failed")
+      ai_log('err', f"Unexpected error: {e}")
+    finally:
+      if repeat:
+        ai_log('tool', f"Repeat finished: {count['runs']} runs, {count['ok']} went well, {count['bad']} had problems.")
+      root.after(0, _ai_memory_status)
+
+  if repeat:
+    aiRepeatCount.config(text="")
+    ai_log('tool', f"Repeating until stopped ({pause:g} s between runs; stops after {max_fails} failures in a row).")
+  threading.Thread(target=worker, daemon=True).start()
+
+
+def ai_stop():
+  RUN['ai_repeat_stop'] = True                     # also ends Repeat until stopped
+  AI_ASSISTANT.stop()
+  RUN['liveJog'] = False
+  try:
+    if _ai_real_robot():
+      RUN['robot'].stop()
+  except Exception as e:
+    logger.debug(f"AI stop: {e}")
+  ai_log('err', "Stop requested.")
+
+
+RUN['ai_recorder'] = None
+
+
+def _ai_talk_meter(rec):
+  """While recording, show the mic level on the Talk button so you can see it hears you."""
+  if RUN.get('ai_recorder') is not rec:
+    return
+  lvl = rec.level
+  if lvl > 0.3:                                      # louder than about -42 dBFS
+    RUN['ai_heard_sound'] = True
+  bars = int(round(lvl * 8))
+  aiTalkBut.config(text="◼ " + "▮" * bars + "▯" * (8 - bars) + "  click to stop")
+  root.after(80, lambda: _ai_talk_meter(rec))
+
+
+def _ai_voice_offline():
+  """True when voice is transcribed on this PC: the Trained Model brain works with no internet."""
+  return bool(ar4_ai.PROVIDERS.get(CAL.get('AIprovider'), {}).get('trained'))
+
+
+def _ai_transcribe(wav):
+  """Speech -> text (any thread). Trained Model: offline on this PC (Vosk), limited to the words
+  its word matching knows. Any other brain: Gemini or OpenAI, as before."""
+  if _ai_voice_offline():
+    data = None
+    try:
+      with open(str(CAL.get('AItrainedFile') or ''), encoding='utf-8') as f:
+        data = json.load(f)
+    except (OSError, ValueError):
+      pass                                           # no model file: the command words still work
+    return ar4_ai.transcribe_offline(wav, ar4_ai.trained_vocabulary(data, CAL.get('AIwakeWord', '')))
+  return ar4_ai.transcribe_wav(wav, {p: CAL.get(k, '') for p, k in AI_KEY_SLOTS.items()},
+                               str(CAL.get('AImodel') or ar4_ai.DEFAULT_MODEL),
+                               prefer=CAL['AIprovider'])
+
+
+def _ai_got_transcript(text):
+  """Show what was heard; send it now, or leave it in the command box to check first."""
+  if not aiVoiceConfirmVal.get():
+    ai_run_command(text)
+    return
+  aiCmdEntry.delete(0, 'end')
+  aiCmdEntry.insert(0, text)
+  aiCmdEntry.focus_set()
+  aiCmdEntry.icursor('end')
+  ai_log('tool', f"Heard: \"{text}\" - press Enter or Send to run it (edit it first if needed).")
+
+
+def ai_toggle_talk():
+  rec = RUN.get('ai_recorder')
+  if rec is None:                                    # start listening
+    try:
+      rec = ar4_ai.Recorder(CAL.get('AImicDevice', ''))
+      rec.start()
+    except ar4_ai.AIError as e:
+      ai_log('err', str(e))
+      return
+    RUN['ai_recorder'] = rec
+    RUN['ai_heard_sound'] = False
+    _ai_talk_meter(rec)
+    return
+  RUN['ai_recorder'] = None                          # stop + transcribe + run
+  aiTalkBut.config(text="\U0001F3A4 Talk")
+  wav = rec.stop()
+  if not wav:
+    ai_log('err', "Recording was too short - click Talk, speak, then click again.")
+    return
+  if not RUN.get('ai_heard_sound'):
+    ai_log('err', "The microphone picked up almost nothing - check the Microphone setting in 5. Voice.")
+  ai_log('tool', "Transcribing on this PC (offline)…" if _ai_voice_offline() else "Transcribing…")
+
+  def worker():
+    try:
+      text = _ai_transcribe(wav)
+    except ar4_ai.AIError as e:
+      ai_log('err', str(e))
+      return
+    if text:
+      root.after(0, lambda: _ai_got_transcript(text))
+    else:
+      ai_log('err', "I didn't catch any words in that recording.")
+
+  threading.Thread(target=worker, daemon=True).start()
+
+
+# ---- live mode -------------------------------------------------------------------------------
+# ar4_ai.WakeListener listens for the wake word on its own thread. Its callbacks never touch
+# Tk (a Tk call from that thread would wait on the main thread): state goes through RUN and
+# commands through a queue, both picked up by _ai_live_poll on the Tk thread.
+RUN['ai_live'] = None
+RUN['ai_live_state'] = 'off'
+RUN['ai_live_busy'] = False          # transcribing a live command
+RUN['ai_live_cancel'] = False        # the wake word was said again meanwhile: drop that command
+RUN['ai_live_failed'] = False
+AI_LIVE_CMDS = _queue.Queue()
+
+
+_AI_TONES = {}
+
+
+def _ai_tone_wav(freq, ms):
+  """A short sine tone as WAV bytes, with soft edges (no click). Cached."""
+  key = (freq, ms)
+  if key not in _AI_TONES:
+    import io, wave
+    rate = 22050
+    n = int(rate * ms / 1000)
+    t = np.arange(n) / rate
+    edge = max(1, int(rate * 0.008))
+    env = np.ones(n)
+    env[:edge] = np.linspace(0, 1, edge)
+    env[-edge:] = np.linspace(1, 0, edge)
+    pcm = (np.sin(2 * np.pi * freq * t) * env * 0.5 * 32767).astype('<i2')
+    bio = io.BytesIO()
+    with wave.open(bio, 'wb') as w:
+      w.setnchannels(1)
+      w.setsampwidth(2)
+      w.setframerate(rate)
+      w.writeframes(pcm.tobytes())
+    _AI_TONES[key] = bio.getvalue()
+  return _AI_TONES[key]
+
+
+def _ai_beep(kind):
+  """Short tone: high = 'I'm listening', low = 'stopped'. Own thread (PlaySound blocks).
+  Played as a normal sound (default speakers / headset): winsound.Beep uses the legacy
+  beep path, which many Windows 10/11 audio setups never play."""
+  def go():
+    try:
+      if IS_WINDOWS:
+        import winsound
+        freq, ms = (1200, 120) if kind == 'wake' else (500, 350)
+        try:
+          winsound.PlaySound(_ai_tone_wav(freq, ms), winsound.SND_MEMORY | winsound.SND_NODEFAULT)
+        except Exception:
+          winsound.Beep(freq, ms)
+      else:
+        sys.stdout.write('\a')
+        sys.stdout.flush()
+    except Exception:
+      pass
+  threading.Thread(target=go, daemon=True).start()
+
+
+def _ai_live_on_wake():
+  """Listener thread. Wake word while something runs = stop; otherwise record a command."""
+  if AI_ASSISTANT.busy.locked() or RUN['ai_live_busy'] or getattr(tab1, 'runTrue', 0) == 1:
+    RUN['ai_live_cancel'] = True
+    _ai_beep('stop')
+    ai_stop()                                   # thread-safe: flags + a raw stop to the robot
+    if getattr(tab1, 'runTrue', 0) == 1:
+      AI_LIVE_CMDS.put(('stop_prog', None))     # a program from the Main tab: stop it on Tk
+    ai_log('err', "Stopped by voice.")
+    return True
+  RUN['ai_live_cancel'] = False
+  _ai_beep('wake')
+  ai_log('tool', "Listening…")
+  return False
+
+
+def _ai_live_on_command(wav):
+  """Own thread: transcribe, then queue the command for the Tk thread."""
+  RUN['ai_live_busy'] = True
+  try:
+    text = _ai_transcribe(wav)
+  except ar4_ai.AIError as e:
+    ai_log('err', f"Live mode: {e}")
+    return
+  finally:
+    RUN['ai_live_busy'] = False
+  if RUN['ai_live_cancel']:
+    return
+  text = ar4_ai.strip_wake_words(text or '', CAL.get('AIwakeWord', ''))
+  if not text:
+    ai_log('err', "Live mode: I didn't catch a command.")
+    return
+  AI_LIVE_CMDS.put(('run', text))
+
+
+def _ai_live_poll():
+  """Tk thread: show the listener state, run queued commands, untick a failed start."""
+  st = RUN['ai_live_state']
+  word = str(CAL.get('AIwakeWord', 'hey jarvis'))
+  live = RUN.get('ai_live')
+  how = f" ({live.engine})" if live is not None and live.engine else ""
+  off_txt = "Live mode: off" if _live_ok else f"Live mode: {_live_why}"
+  aiLiveLab.config(text={'listening': f"Live mode: listening for \"{word}\"{how}",
+                         'recording': "Live mode: recording your command…",
+                         'off': off_txt}.get(st, f"Live mode: {st}"),
+                   style="OK.TLabel" if st in ('listening', 'recording') else "Muted.TLabel")
+  if RUN['ai_live_failed']:
+    RUN['ai_live_failed'] = False
+    aiLiveVal.set(0)
+  try:
+    while True:
+      kind, text = AI_LIVE_CMDS.get_nowait()
+      if kind == 'run':
+        ai_run_command(text)
+      elif kind == 'stop_prog':
+        stopProg()
+  except _queue.Empty:
+    pass
+  root.after(150, _ai_live_poll)
+
+
+def ai_toggle_live():
+  old = RUN.get('ai_live')
+  if old is not None:
+    RUN['ai_live'] = None
+    old.stop()
+  RUN['ai_live_want'] = bool(aiLiveVal.get())     # plain flag: the start thread must not read Tk
+  if not RUN['ai_live_want']:
+    RUN['ai_live_state'] = 'off'
+    if old is not None:
+      ai_log('tool', "Live mode off.")
+    return
+  ai_save_settings(quiet=True)
+  thr = min(0.95, max(0.1, _ai_f('AIwakeSens', 0.5)))
+  word = str(CAL.get('AIwakeWord', 'hey jarvis'))
+  listener = ar4_ai.WakeListener(CAL.get('AImicDevice', ''), word, thr,
+                                 on_wake=_ai_live_on_wake, on_command=_ai_live_on_command,
+                                 on_status=lambda s: RUN.__setitem__('ai_live_state', s),
+                                 pause_s=_ai_f('AIwakePause', 1.5))
+
+  def start():                                  # own thread: the first start downloads models
+    try:
+      listener.start()
+    except Exception as e:
+      RUN['ai_live_state'] = 'off'
+      RUN['ai_live_failed'] = True
+      ai_log('err', f"Live mode could not start: {e}")
+      return
+    if not RUN.get('ai_live_want') or RUN.get('ai_live') is not None:
+      listener.stop()                           # switched off (or restarted) while starting
+      return
+    RUN['ai_live'] = listener
+    ai_log('tool', f"Live mode on: say \"{word}, pick up the blue pen\". "
+                   f"Say \"{word}\" while the robot works to stop it.")
+
+  RUN['ai_live_state'] = 'starting…'
+  threading.Thread(target=start, daemon=True).start()
+
+
+def _ai_live_restart():
+  """Wake word or threshold changed: restart the listener if it is on."""
+  if aiLiveVal.get():
+    ai_toggle_live()
+
+
+_live_ok, _live_why = ar4_ai.WakeListener.available()
+_ai_live_poll()
+
+aiSendBut.config(command=ai_run_command)
+aiCmdEntry.bind('<Return>', lambda e: ai_run_command())
+aiTalkBut.config(command=ai_toggle_talk)
+aiStopBut.config(command=ai_stop)
+if not ar4_ai.Recorder.available():
+  aiTalkBut.config(state='disabled')
+  ai_log('err', "Talk is off: no microphone support. Install it with  pip install sounddevice  "
+                "and restart.")
+_txt, _sty = _ai_key_ok_text()
+aiKeyStatus.config(text=_txt, style=_sty)
+_ai_memory_status()
+ai_log('tool', 'Quick start: pick Gemini, ChatGPT or Grok and paste its API key, click "Start practice" (Practice tab), '
+               'then type or say "pick up the red pen".')
 
 
 #tkinter.messagebox.showwarning("AR4 License / Copyright notice", msg)

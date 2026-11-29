@@ -1,0 +1,8 @@
+## RUN ONCE ##
+
+## START PROGRAM LOOP ##
+Move L [*] X 235.402 Y 7.066 Z 625.854 Rz -37.148 Ry -1.859 Rx -0.631 J7 0.0 J8 0.0 J9 0.0 Sp 25 Ac 15 Dc 15 Rm 50 Rnd 15 $ A
+Move L [*] X 235.402 Y 7.066 Z 625.854 Rz 35.394 Ry -1.869 Rx 0.590 J7 0.0 J8 0.0 J9 0.0 Sp 25 Ac 15 Dc 15 Rm 50 Rnd 15 $ A
+Move L [*] X 235.402 Y 7.066 Z 625.854 Rz -37.148 Ry -1.859 Rx -0.631 J7 0.0 J8 0.0 J9 0.0 Sp 25 Ac 15 Dc 15 Rm 50 Rnd 15 $ A
+Wait Time = 2
+Call Program - Home.ar4

@@ -9,8 +9,49 @@ from tkinter import Listbox, END, Tk
 import ttkbootstrap as ttk_bootstrap
 from typing import Union
 
+# API keys are kept out of ARconfig.json / custom.json / defaults.json (which are tracked by
+# git and shared) and stored in ai_keys.json instead, which .gitignore excludes.
+SECRET_KEYS = ('AIgeminiKey', 'AIopenaiKey', 'AIxaiKey')
+SECRETS_FILE = 'ai_keys.json'
+
+
+def load_secrets(secrets_file: str = SECRETS_FILE) -> dict:
+    ''' API keys from the private keys file ({} when there is none) '''
+    try:
+        with open(secrets_file, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        return {k: str(data.get(k, '')) for k in SECRET_KEYS if k in data}
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        logger.error(f"Could not read {secrets_file}: {e}")
+        return {}
+
+
+def save_secrets(values: dict, secrets_file: str = SECRETS_FILE) -> bool:
+    ''' Write the API keys to the private keys file (only when they changed) '''
+    new = {k: str(values.get(k) or '') for k in SECRET_KEYS}
+    old = load_secrets(secrets_file)
+    if all(new[k] == old.get(k, '') for k in SECRET_KEYS):
+        return True
+    if not any(new.values()) and not os.path.exists(secrets_file):
+        return True
+    try:
+        with open(secrets_file, 'w', encoding='utf-8') as f:
+            json.dump(new, f, indent=4)
+        return True
+    except Exception as e:
+        logger.error(f"Error saving API keys to {secrets_file}: {e}")
+        return False
+
+
+def strip_secrets(data: dict) -> dict:
+    ''' Copy of a config dict with the API key fields blanked '''
+    return {k: ('' if k in SECRET_KEYS else v) for k, v in data.items()}
+
+
 def save_calibration(calibration_data: dict, calibration_file: str="ARconfig.json") -> bool:
-    ''' Save calibration data to JSON file '''
+    ''' Save calibration data to JSON file (API keys go to the private keys file) '''
 
     # Recast tk vars appropriately as they are not JSON serializable
     data_to_save = {}
@@ -25,7 +66,11 @@ def save_calibration(calibration_data: dict, calibration_file: str="ARconfig.jso
                 data_to_save[key] = None  # or 0, or skip this key entirely
         else:
             data_to_save[key] = value
-    
+
+    if any(k in data_to_save for k in SECRET_KEYS):
+        save_secrets(data_to_save)
+        data_to_save = strip_secrets(data_to_save)
+
     # Ensure the data is json serializable before writing
     try:
         json_data = json.dumps(data_to_save, indent=4)
@@ -98,6 +143,11 @@ def load_calibration(calibration_file: str='ARconfig.json', defaults_file='defau
             loaded_defaults = True
 
         if calibration_data is not None:
+            # keys from the private file win; a key still sitting in an old config file is
+            # kept in memory and moved to the private file on the next save
+            for k, v in load_secrets().items():
+                if v:
+                    calibration_data[k] = v
             calibration_data["_loaded_defaults_due_to_config_error"] = loaded_defaults
             calibration_data["_bad_config_keys"] = bad_keys
             return calibration_data

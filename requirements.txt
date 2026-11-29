@@ -7,6 +7,10 @@ opencv-contrib-python
 inputs
 ttkbootstrap
 cadquery
+sounddevice
+openwakeword    # AI live mode (wake word); optional - the program runs without it
+vosk            # AI live mode: any typed wake phrase, no training; optional
+anthropic       # AI Assist with Anthropic Claude; optional
 
 # Only install on Windows
 pywin32; sys_platform == "win32"

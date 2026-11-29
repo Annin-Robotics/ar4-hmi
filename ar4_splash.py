@@ -14,10 +14,13 @@ bar moving no matter how busy the main program is.
 Protocol (one command per line):
     stdin  <- "msg <text>"       change the message under the animation
               "center <x> <y>"   move the window so its centre is at that screen point
+              "abort_on <text>"  show <text> (e.g. "Press Esc to abort") and report the Esc key
+              "abort_off"        hide that text and stop reporting Esc
               "close"            exit
               (stdin closing also exits: the parent is gone)
     stdout -> "ready"            window is on screen
               "skip"             the user clicked the splash
+              "abort"            the user pressed Esc while abort_on was active
 Nothing else in the program depends on this module.
 """
 
@@ -28,7 +31,7 @@ import threading
 import time
 import tkinter as tk
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__))   # exe build: the folder with AR4.exe
 ASSETS = os.path.join(HERE, "assets")
 
 # Same values as ar4_ui.PALETTES["dark"] (kept local so this process imports nothing heavy)
@@ -38,7 +41,7 @@ MUTED = "#8a94a2"
 BORDER = "#2e343d"
 ACCENT = "#ff7a1a"
 APP_NAME = "AR4 Robot Control"
-APP_VERSION = "8.1"
+APP_VERSION = "8.2"
 FPS = 30
 
 
@@ -53,8 +56,29 @@ def _font(size, weight="normal"):
     return ("TkDefaultFont", size, weight)
 
 
+def _esc_down_in_app(parent_pid):
+    """Windows: True while Esc is held and the foreground window belongs to this splash or
+    to the main program. The main program cannot see the key itself (its Tk loop is blocked
+    on the serial port), and the keyboard focus is usually still on its window."""
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        if not user32.GetAsyncKeyState(0x1B) & 0x8000:
+            return False
+        pid = ctypes.c_ulong(0)
+        user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), ctypes.byref(pid))
+        return pid.value in (os.getpid(), parent_pid)
+    except Exception:
+        return False
+
+
 class SplashWindow:
-    def __init__(self, message, center=None):
+    def __init__(self, message, center=None, parent_pid=None):
+        self.center = center
+        self.parent_pid = parent_pid
+        self.abortable = False
+        self._esc_was_down = False
+        self._last_abort = 0.0
         self.root = tk.Tk(className="AR4Splash")
         w = self.root
         w.withdraw()
@@ -99,13 +123,17 @@ class SplashWindow:
         self.msg = tk.Label(w, text=message, bg=BG, fg=MUTED, font=_font(11), anchor="w")
         self.msg.pack(fill="x", padx=pad, pady=(4, 14))
 
+        # "Press Esc to abort" line, packed above the bar only while abort_on is active
+        self.hint = tk.Label(w, text="", bg=BG, fg=ACCENT, font=_font(11, "bold"), anchor="w")
+
         self.bar_w = self.photo.width()
         self.bar = tk.Canvas(w, width=self.bar_w, height=3, bg=BORDER, highlightthickness=0, bd=0)
         self.bar.pack(padx=pad, pady=(0, pad))
         self.seg = self.bar.create_rectangle(0, 0, 0, 3, fill=ACCENT, width=0)
 
-        for wid in (w, self.anim, self.msg):
+        for wid in (w, self.anim, self.msg, self.hint):
             wid.bind("<Button-1>", self._skip)
+        w.bind("<Escape>", self._abort)
 
         w.update_idletasks()
         self.place(center)
@@ -147,15 +175,50 @@ class SplashWindow:
                     return
                 if line.startswith("msg "):
                     self.msg.configure(text=line[4:])
+                elif line.startswith("abort_on"):
+                    self._set_abortable(line[8:].strip() or "Press Esc to abort")
+                elif line == "abort_off":
+                    self._set_abortable(None)
                 elif line.startswith("center "):
                     try:
                         _, x, y = line.split()
-                        self.place((float(x), float(y)))
+                        self.center = (float(x), float(y))
+                        self.place(self.center)
                     except ValueError:
                         pass
         except queue.Empty:
             pass
+        if self.abortable and sys.platform == "win32":
+            down = _esc_down_in_app(self.parent_pid)
+            if down and not self._esc_was_down:
+                self._abort()
+            self._esc_was_down = down
         self.root.after(50, self._poll)
+
+    # -- Esc to abort -----------------------------------------------------------------------
+    def _set_abortable(self, hint):
+        self.abortable = hint is not None
+        if self.abortable:
+            self.hint.configure(text=hint)
+            self.hint.pack(fill="x", padx=40, pady=(0, 14), before=self.bar)
+            self._esc_was_down = True      # a key already held down does not count
+            self._take_focus()
+        else:
+            self.hint.pack_forget()
+        self.root.update_idletasks()
+        self.place(self.center)            # the window changed height: keep it centred
+
+    def _take_focus(self):
+        try:
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+
+    def _abort(self, _evt=None):
+        if not self.abortable or time.monotonic() - self._last_abort < 0.5:
+            return
+        self._last_abort = time.monotonic()
+        _say("abort")
 
     # -- animation --------------------------------------------------------------------------
     def _tick(self):
@@ -182,6 +245,8 @@ class SplashWindow:
         self.root.after(16, self._tick)
 
     def _skip(self, _evt=None):
+        if self.abortable:
+            self._take_focus()             # clicking the window gives it the keyboard for Esc
         _say("skip")
 
 
@@ -197,6 +262,7 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     message = "Starting"
     center = None
+    parent_pid = None
     i = 0
     while i < len(argv):
         if argv[i] == "--message" and i + 1 < len(argv):
@@ -208,10 +274,16 @@ def main(argv=None):
             except ValueError:
                 center = None
             i += 2
+        elif argv[i] == "--parent-pid" and i + 1 < len(argv):
+            try:
+                parent_pid = int(argv[i + 1])
+            except ValueError:
+                parent_pid = None
+            i += 2
         else:
             i += 1
     try:
-        win = SplashWindow(message, center)
+        win = SplashWindow(message, center, parent_pid)
         win.root.mainloop()
     except tk.TclError:
         return 1

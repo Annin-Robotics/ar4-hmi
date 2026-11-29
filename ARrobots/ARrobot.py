@@ -11,6 +11,8 @@ logger = logging.getLogger("ARrobots")
 # Reply returned instead of raising when a command is sent with no robot connected, so the
 # HMI can show "Robot not connected" rather than crashing a worker thread.
 NOT_CONNECTED_RESPONSE = '{"msg":"error","code":"N"}'
+# Returned by command() when an abort's stop got no reply from the robot (request_abort)
+ABORT_RESPONSE = '{"msg":"error","code":"AB"}'
 
 
 class ARRobot:
@@ -28,6 +30,17 @@ class ARRobot:
         # Called with a list of 6 joint angles for every live {"msg":"tele"} message the
         # firmware sends while streaming. Runs on whichever thread is reading the port.
         self.telemetry_callback = None
+        # Abortable commands (calibration). While `abortable` is True, command() polls the
+        # port instead of blocking in readline(), and when request_abort() has been called
+        # (from any thread) it sends {"cmd":"stop"} itself, from the waiting thread, so no
+        # second thread ever writes to the port while a read is pending.
+        self.abortable = False
+        self.abort_unconfirmed = False      # last abort: robot did not answer the stop
+        self._abort_req = threading.Event()
+
+    def request_abort(self):
+        """Ask the command() currently waiting (abortable mode) to stop the robot."""
+        self._abort_req.set()
 
     def connect(self):
         if self.is_connected():
@@ -763,6 +776,9 @@ class ARRobot:
 
             self.send_json(command_dict)
 
+            if self.abortable:
+                return self._wait_reply_abortable(command_dict, timeout)
+
             start_time = time.time()
 
             while True:
@@ -778,6 +794,41 @@ class ARRobot:
 
                 if response and not self._handle_telemetry(response):
                     return response
+
+    def _wait_reply_abortable(self, command_dict, timeout, confirm_s=3.0):
+        """Reply wait for command() in abortable mode (caller holds command_lock).
+        Polls instead of blocking so an abort request is seen at once; sends the stop from
+        this thread, then waits up to confirm_s for the firmware's reply."""
+        start_time = time.time()
+        stop_sent_at = None
+        while True:
+            if self._abort_req.is_set() and stop_sent_at is None:
+                self._abort_req.clear()
+                try:
+                    self.send_json({"cmd": "stop"})
+                    logger.warning(f"Abort: stop sent while waiting for {command_dict.get('cmd')}")
+                except Exception as e:
+                    logger.error(f"Abort: could not send stop: {e}")
+                stop_sent_at = time.time()
+
+            if stop_sent_at is not None and time.time() - stop_sent_at > confirm_s:
+                logger.error(f"Abort: robot did not answer the stop within {confirm_s:.0f} s")
+                self.abort_unconfirmed = True
+                return ABORT_RESPONSE
+
+            if stop_sent_at is None and time.time() - start_time > timeout:
+                raise TimeoutError(f"Timed out waiting for response to command: {command_dict}")
+
+            if self.serial_connection.in_waiting == 0:
+                time.sleep(0.005)
+                continue
+
+            raw = self.serial_connection.readline()
+            line = raw.decode(errors="replace").strip()
+            if line and not self._handle_telemetry(line):
+                if stop_sent_at is not None:
+                    logger.info(f"Abort: robot answered the stop: {line[:80]}")
+                return line
 
 
 class ARNano:
