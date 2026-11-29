@@ -1,4 +1,4 @@
-//VERSION 8.1
+//VERSION 8.2
 
 /*  AR4 Robot Control Software
     Copyright (c) 2024, Chris Annin
@@ -78,8 +78,10 @@
 //                 near J5 = 0, J4/J6 unwrapped into the joint limits instead of jumping 360 deg at +/-180, waypoint
 //                 jump guard for Move L / Move A / live jogs, Cartesian Rx/Ry/Rz jog rotates about the world axes.
 //                 Solver shared with ARrobots/src/kinematics.cpp (PC virtual robot) - keep both in step.
+// 8.2 - 11/16/26 - limit calibration can be aborted with the stop command (Esc on the PC); an aborted
+//                 calibration leaves the robot uncalibrated.
 
-const char *FIRMWARE_VERSION = "8.1";
+const char *FIRMWARE_VERSION = "8.2";
 
 //////////////////////////////////////////////////////////////////////////////
 //DEBUGGING

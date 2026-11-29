@@ -128,7 +128,7 @@ program falls back to a pure-Python solver automatically. To compile your own, s
 
 ## Firmware
 
-Flash the Teensy 4.1 with [sketches/AR4_teensy41_sketch_v8.1/](sketches/AR4_teensy41_sketch_v8.1/)
+Flash the Teensy 4.1 with [sketches/AR4_teensy41_sketch_v8.2/](sketches/AR4_teensy41_sketch_v8.2/)
 using the Arduino IDE with Teensyduino. Sketches for the optional Mega and Nano boards are in
 [sketches/AR4_mega_sketch_v2.0/](sketches/AR4_mega_sketch_v2.0/) and
 [sketches/AR4_nano_sketch_v2.0/](sketches/AR4_nano_sketch_v2.0/).
